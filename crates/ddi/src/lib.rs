@@ -90,7 +90,7 @@ pub use nvlist::{
     AllocPolicy, KmNoSleep, KmSleep, NvEncoding, NvList, NvListRef, NvPair, NvStrings, NvValue, PackedNvList,
 };
 pub use pci::{ClassCode, IdleSpeed, PciConfig};
-pub use poll::{PollEvents, PollHead, PollHeads, PollRegistration};
+pub use poll::{PollBox, PollEvents, PollHead, PollHeads, PollRegistration};
 pub use prop::{PropBuf, PropError, PropString, PropStrings, Props, ReadOnly, ReadWrite};
 pub use regs::{AccessAttr, DataOrder, Endian, FaultMode, Reg, RegBlock, RegError, RegMap, RegValue, RepMode};
 pub use sync::{CondVar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, Semaphore, WaitResult};
@@ -115,7 +115,7 @@ pub mod prelude {
     pub use crate::module::{CharDevice, DevmapHandle, Driver, MapRequest};
     pub use crate::nvlist::{NvEncoding, NvList, NvListRef};
     pub use crate::pci::PciConfig;
-    pub use crate::poll::{PollEvents, PollHead, PollHeads, PollRegistration};
+    pub use crate::poll::{PollBox, PollEvents, PollHead, PollHeads, PollRegistration};
     pub use crate::prop::{PropBuf, PropError, PropString, PropStrings, Props};
     pub use crate::regs::{AccessAttr, DataOrder, Endian, FaultMode, Reg, RegBlock, RegError, RegMap, RepMode};
     pub use crate::sync::{
