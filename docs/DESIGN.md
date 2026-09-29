@@ -972,6 +972,7 @@ The run on `oibldofgate` (illumos `cda5b9a49f`, OpenIndiana Hipster
 | `ddi-gld-sys` | 7 of 7 | 41 of 41 | 14 of 14 | `misc/gld` loaded for the check |
 | `ddi-ktest-sys` | not checked | not checked | 16 of 16 | `drv/ktest` is not installed on the image; its symbols were read from the packaged module |
 | `illumos-kernel-private-sys` | 2 of 2 | 21 of 21 | 13 of 13 | checked on 29 September 2026 on a disposable guest with the same kernel; `makespecvp` and `specfind` resolve from `specfs`, the rest from `genunix` |
+| `illumos-kernel-private-virtio-sys` | 1 of 1 | none | 48 of 48 | checked on 30 September 2026 on `oibldofgate` (illumos `cda5b9a49f`, the `virtio` module loaded by `vioblk` and `vioif`); every symbol resolves from `virtio` |
 
 No size, no offset and no symbol disagreed with the kernel. Every count
 below the total is a type that CTF cannot name; those types are covered by
