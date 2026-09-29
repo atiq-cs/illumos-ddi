@@ -1,0 +1,224 @@
+//! Polling: the `chpoll(9E)` entry point and the `pollhead` it hands out.
+//!
+//! A character device that can make `poll(2)` wait keeps a [`PollHead`]
+//! for every minor device (for a clone-open driver, every open file),
+//! answers [`CharDevice::chpoll`](crate::CharDevice::chpoll) with the
+//! events that are ready and a [`PollRegistration`] of that head, and calls
+//! [`PollHead::wakeup`] (`pollwakeup(9F)`) whenever an event it reported as
+//! not ready becomes ready.
+//!
+//! The kernel keeps pointers into the head after `chpoll(9E)` has returned,
+//! until `pollhead_clean(9F)` removes them. A head that moves or is freed
+//! while pollers are registered on it leaves the kernel with dangling
+//! pointers, which `pollwakeup(9F)` and the next `poll(2)` dereference.
+//! This module makes both impossible in safe code:
+//!
+//! * [`PollHead`] is `!Unpin`, so a registration can only be taken from a
+//!   pinned head ([`PollHead::registration`] takes `Pin<&Self>`). Pinning
+//!   guarantees that the memory of the head is not reused before its
+//!   destructor has run.
+//! * Dropping a [`PollHead`] calls `pollhead_clean(9F)`, so the destructor
+//!   that pinning guarantees is the one that detaches the pollers.
+//! * The glue, not the driver, decides whether the kernel receives the
+//!   registration: `chpoll(9E)` must return the head when no event is
+//!   ready and `anyyet` is zero, and always when `POLLET` is requested, so
+//!   [`CharDevice::chpoll`](crate::CharDevice::chpoll) returns one in every
+//!   case and cannot forget it.
+//!
+//! A head is usually allocated with [`KBox::pin`](crate::KBox::pin) when
+//! the file is opened and dropped in `close(9E)`.
+
+use core::cell::UnsafeCell;
+use core::marker::PhantomPinned;
+use core::pin::Pin;
+use core::ptr::NonNull;
+
+use crate::sys;
+
+/// A set of `poll(2)` event bits (`POLLIN`, `POLLOUT` and so on), as
+/// `chpoll(9E)` receives them in `events` and reports them in `reventsp`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PollEvents(i16);
+
+impl PollEvents {
+    /// No events.
+    pub const NONE: PollEvents = PollEvents(0);
+    /// Data other than high-priority data may be read (`POLLIN`).
+    pub const IN: PollEvents = PollEvents(sys::POLLIN);
+    /// Normal data may be read (`POLLRDNORM`).
+    pub const RDNORM: PollEvents = PollEvents(sys::POLLRDNORM);
+    /// High-priority data may be read (`POLLPRI`).
+    pub const PRI: PollEvents = PollEvents(sys::POLLPRI);
+    /// Data may be written without blocking (`POLLOUT`).
+    pub const OUT: PollEvents = PollEvents(sys::POLLOUT);
+    /// Normal data may be written (`POLLWRNORM`).
+    pub const WRNORM: PollEvents = PollEvents(sys::POLLWRNORM);
+    /// An error occurred; reported only (`POLLERR`).
+    pub const ERR: PollEvents = PollEvents(sys::POLLERR);
+    /// The device has been disconnected; reported only (`POLLHUP`).
+    pub const HUP: PollEvents = PollEvents(sys::POLLHUP);
+    /// Edge-triggered polling through `/dev/poll` or `epoll(7)`; requested
+    /// only (`POLLET`).
+    pub const ET: PollEvents = PollEvents(sys::POLLET);
+
+    /// Creates a set from the raw bits.
+    pub const fn from_bits(bits: i16) -> PollEvents {
+        PollEvents(bits)
+    }
+    /// Returns the raw bits.
+    pub const fn bits(self) -> i16 {
+        self.0
+    }
+    /// Combines two sets.
+    pub const fn union(self, other: PollEvents) -> PollEvents {
+        PollEvents(self.0 | other.0)
+    }
+    /// Returns the events present in both sets.
+    pub const fn intersection(self, other: PollEvents) -> PollEvents {
+        PollEvents(self.0 & other.0)
+    }
+    /// Reports whether any event in `other` is present.
+    pub const fn intersects(self, other: PollEvents) -> bool {
+        self.0 & other.0 != 0
+    }
+    /// Reports whether the set is empty.
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+}
+
+/// The head of the list of threads polling one minor device, a `struct
+/// pollhead`. See the [module documentation](self).
+///
+/// It is `!Unpin`: pin it (usually with [`KBox::pin`](crate::KBox::pin))
+/// before handing it to the kernel. Dropping it calls `pollhead_clean(9F)`.
+///
+/// A registration cannot be taken from a head that is not pinned:
+///
+/// ```compile_fail,E0277
+/// use core::pin::Pin;
+/// use ddi::poll::{PollHead, PollRegistration};
+/// fn register(head: &PollHead) -> PollRegistration {
+///     Pin::new(head).registration()
+/// }
+/// ```
+///
+/// A pinned head gives one; the two differ only in the pin:
+///
+/// ```no_run
+/// use core::pin::Pin;
+/// use ddi::poll::{PollHead, PollRegistration};
+/// fn register(head: Pin<&PollHead>) -> PollRegistration {
+///     head.registration()
+/// }
+/// ```
+pub struct PollHead {
+    ph: UnsafeCell<sys::pollhead>,
+    _pinned: PhantomPinned,
+}
+
+// SAFETY: the kernel serialises access to the pollhead with its own locks;
+// pollwakeup(9F) and pollhead_clean(9F) may be called from any thread, and
+// the Rust side never reads or writes the fields.
+unsafe impl Send for PollHead {}
+// SAFETY: as above; shared references only reach pollwakeup(9F).
+unsafe impl Sync for PollHead {}
+
+impl PollHead {
+    /// Creates a head with no pollers: all fields zero, as `chpoll(9E)`
+    /// requires.
+    pub const fn new() -> PollHead {
+        PollHead {
+            ph: UnsafeCell::new(sys::pollhead {
+                ph_list: core::ptr::null_mut(),
+                ph_pad1: core::ptr::null_mut(),
+                ph_pad2: 0,
+            }),
+            _pinned: PhantomPinned,
+        }
+    }
+
+    /// Wakes the threads polling this head for any of `events`, with
+    /// `pollwakeup(9F)` once per event bit. Callable from user, kernel and
+    /// interrupt context; call it without holding a lock that `chpoll(9E)`
+    /// takes only if the driver's own locking allows, since the kernel may
+    /// call `chpoll(9E)` again from the woken thread.
+    pub fn wakeup(self: Pin<&Self>, events: PollEvents) {
+        let mut bits = events.bits() as u16;
+        while bits != 0 {
+            let bit = bits & bits.wrapping_neg();
+            bits &= !bit;
+            // SAFETY: the head is pinned, so its address is stable, and it
+            // stays valid until its destructor has called pollhead_clean.
+            unsafe { sys::pollwakeup(self.ph.get(), bit as i16) };
+        }
+    }
+
+    /// Returns the registration that [`CharDevice::chpoll`](crate::CharDevice::chpoll)
+    /// hands to the glue. It holds the address of the head without a
+    /// lifetime, which is sound because a pinned head stays where it is
+    /// until its destructor has detached every poller.
+    pub fn registration(self: Pin<&Self>) -> PollRegistration {
+        // SAFETY: UnsafeCell::get never returns a null pointer.
+        PollRegistration(unsafe { NonNull::new_unchecked(self.ph.get()) })
+    }
+}
+
+impl Default for PollHead {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for PollHead {
+    fn drop(&mut self) {
+        // SAFETY: the head is valid; afterwards the kernel holds no pointer
+        // into it. pollhead_clean(9F) may be called from user or kernel
+        // context, which is where values are dropped.
+        unsafe { sys::pollhead_clean(self.ph.get()) };
+    }
+}
+
+/// The address of a pinned [`PollHead`], for the `chpoll(9E)` glue. It can
+/// only be created by [`PollHead::registration`] and only read by the glue.
+#[derive(Clone, Copy, Debug)]
+pub struct PollRegistration(NonNull<sys::pollhead>);
+
+impl PollRegistration {
+    pub(crate) fn as_raw(self) -> *mut sys::pollhead {
+        self.0.as_ptr()
+    }
+}
+
+/// Decides whether `chpoll(9E)` must return the pollhead: when no requested
+/// event is ready and no other file in the same `poll(2)` call has reported
+/// one (`anyyet` is zero), and always when edge-triggered polling (`POLLET`)
+/// is requested (`chpoll(9E)`).
+pub(crate) fn must_register(events: PollEvents, revents: PollEvents, anyyet: bool) -> bool {
+    events.intersects(PollEvents::ET) || (revents.is_empty() && !anyyet)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registration_rule() {
+        let none = PollEvents::NONE;
+        let r#in = PollEvents::IN;
+        assert!(must_register(r#in, none, false));
+        assert!(!must_register(r#in, none, true));
+        assert!(!must_register(r#in, r#in, false));
+        assert!(must_register(r#in.union(PollEvents::ET), r#in, true));
+    }
+
+    #[test]
+    fn event_sets() {
+        let e = PollEvents::IN.union(PollEvents::RDNORM);
+        assert!(e.intersects(PollEvents::IN));
+        assert!(!e.intersects(PollEvents::OUT));
+        assert_eq!(e.intersection(PollEvents::RDNORM), PollEvents::RDNORM);
+        assert_eq!(PollEvents::from_bits(e.bits()), e);
+        assert!(PollEvents::NONE.is_empty());
+    }
+}

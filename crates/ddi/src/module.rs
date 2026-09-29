@@ -22,6 +22,7 @@ use crate::cred::Cred;
 use crate::device::{DevInfo, Instance, Minor, OpenFlags, OpenType, OwnNode};
 use crate::error::{DdiError, Errno};
 use crate::ioctl::{DataModel, IoctlArg, IoctlCmd};
+use crate::poll::{self, PollEvents, PollRegistration};
 use crate::sys;
 use crate::uio::Uio;
 
@@ -91,8 +92,8 @@ pub trait Driver: Sized + 'static {
 
 /// The character device entry points, implemented on the instance type.
 ///
-/// Every method has a default. `open` and `close` succeed, `read` and
-/// `write` fail with `ENXIO`, and `ioctl` fails with `ENOTTY`.
+/// Every method has a default. `open` and `close` succeed, `read`,
+/// `write` and `chpoll` fail with `ENXIO`, and `ioctl` fails with `ENOTTY`.
 pub trait CharDevice: Sized + Send + Sync + 'static {
     /// Handles `open(9E)`.
     fn open(
@@ -169,6 +170,28 @@ pub trait CharDevice: Sized + Send + Sync + 'static {
         _ctx: &Sleepable,
     ) -> Result<i32, Errno> {
         Err(Errno::ENOTTY)
+    }
+    /// Handles `chpoll(9E)`, which `poll(2)` and `/dev/poll` call.
+    ///
+    /// `events` are the events the caller asks about, `anyyet` says whether
+    /// another file of the same `poll(2)` call has already reported one.
+    /// The method returns the requested events that are ready now and the
+    /// registration of the minor device's pinned [`PollHead`](crate::PollHead),
+    /// always: the glue hands the head to the kernel exactly when the manual
+    /// requires it (nothing ready and `anyyet` zero, or `POLLET` requested),
+    /// so a driver cannot leave a poller without a way to be woken. The
+    /// driver then calls [`PollHead::wakeup`](crate::PollHead::wakeup) when
+    /// an event becomes ready. The glue removes events that were not
+    /// requested, except `POLLERR` and `POLLHUP`, which are always reported.
+    ///
+    /// The default fails with `ENXIO`, as `nochpoll(9F)` does.
+    fn chpoll(
+        &self,
+        _minor: Minor,
+        _events: PollEvents,
+        _anyyet: bool,
+    ) -> Result<(PollEvents, PollRegistration), Errno> {
+        Err(Errno::ENXIO)
     }
     /// Handles `devmap(9E)`, which validates a user mapping of the device
     /// and describes the memory behind it.
@@ -592,6 +615,35 @@ pub mod glue {
         }
     }
 
+    /// The `chpoll(9E)` entry point for a [`CharDevice`].
+    pub unsafe extern "C" fn chpoll<D: ModuleDef>(
+        dev: sys::dev_t,
+        events: sys::c_short,
+        anyyet: sys::c_int,
+        reventsp: *mut sys::c_short,
+        phpp: *mut *mut crate::sys::pollhead,
+    ) -> sys::c_int
+    where
+        D::Instance: CharDevice,
+    {
+        let Some((minor, inst)) = (unsafe { D::state().instance_for_dev(dev) }) else { return sys::errno::ENXIO };
+        let events = PollEvents::from_bits(events);
+        match inst.chpoll(minor, events, anyyet != 0) {
+            Ok((ready, reg)) => {
+                let always = PollEvents::ERR.union(PollEvents::HUP);
+                let ready = ready.intersection(events.union(always));
+                if !reventsp.is_null() {
+                    unsafe { *reventsp = ready.bits() };
+                }
+                if poll::must_register(events, ready, anyyet != 0) && !phpp.is_null() {
+                    unsafe { *phpp = reg.as_raw() };
+                }
+                0
+            }
+            Err(e) => e.get(),
+        }
+    }
+
     /// The `devmap(9E)` entry point for a [`CharDevice`], installed by the
     /// `ops: [char, devmap]` form of [`module!`](crate::module!).
     pub unsafe extern "C" fn devmap<D: ModuleDef>(
@@ -741,7 +793,8 @@ pub mod glue {
 /// `[char, devmap]` does the same and also makes the device mappable
 /// through the devmap framework: [`CharDevice::devmap`] becomes the
 /// `devmap(9E)` entry point, `ddi_devmap_segmap(9F)` the `segmap(9E)` entry
-/// point, and `D_DEVMAP` is set in `cb_flag`. An empty list produces a
+/// point, and `D_DEVMAP` is set in `cb_flag`. Both character forms install
+/// [`CharDevice::chpoll`] as `chpoll(9E)`. An empty list produces a
 /// module whose `cb_ops` slots all return `ENXIO`.
 ///
 /// ```ignore
@@ -762,6 +815,7 @@ macro_rules! module {
             ioctl: Some($crate::module::glue::ioctl::<$drv>),
             devmap: Some($crate::module::glue::nodev_devmap),
             segmap: Some($crate::module::glue::nodev_segmap),
+            chpoll: Some($crate::module::glue::chpoll::<$drv>),
             flag: 0);
     };
     (driver: $drv:ty, ops: [char, devmap] $(,)?) => {
@@ -774,6 +828,7 @@ macro_rules! module {
             ioctl: Some($crate::module::glue::ioctl::<$drv>),
             devmap: Some($crate::module::glue::devmap::<$drv>),
             segmap: Some($crate::sys::ddi_devmap_segmap),
+            chpoll: Some($crate::module::glue::chpoll::<$drv>),
             flag: $crate::sys::D_DEVMAP);
     };
     (driver: $drv:ty, ops: [] $(,)?) => {
@@ -786,10 +841,11 @@ macro_rules! module {
             ioctl: Some($crate::module::glue::nodev_ioctl),
             devmap: Some($crate::module::glue::nodev_devmap),
             segmap: Some($crate::module::glue::nodev_segmap),
+            chpoll: Some($crate::sys::nochpoll),
             flag: 0);
     };
     (@cb_ops $drv:ty, open: $open:expr, close: $close:expr, read: $read:expr, write: $write:expr, ioctl: $ioctl:expr,
-     devmap: $devmap:expr, segmap: $segmap:expr, flag: $flag:expr) => {
+     devmap: $devmap:expr, segmap: $segmap:expr, chpoll: $chpoll:expr, flag: $flag:expr) => {
         static __DDI_CB_OPS: $crate::module::StaticCell<$crate::sys::cb_ops> =
             $crate::module::StaticCell::new($crate::sys::cb_ops {
                 cb_open: $open,
@@ -803,7 +859,7 @@ macro_rules! module {
                 cb_devmap: $devmap,
                 cb_mmap: Some($crate::module::glue::nodev_mmap),
                 cb_segmap: $segmap,
-                cb_chpoll: Some($crate::sys::nochpoll),
+                cb_chpoll: $chpoll,
                 cb_prop_op: Some($crate::sys::ddi_prop_op),
                 cb_str: ::core::ptr::null_mut(),
                 cb_flag: $crate::sys::D_MP | $crate::sys::D_64BIT | $crate::sys::D_NEW | $flag,
