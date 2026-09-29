@@ -332,7 +332,7 @@ pub enum Claimed {
 }
 
 impl Claimed {
-    fn raw(self) -> sys::uint_t {
+    pub(crate) fn raw(self) -> sys::uint_t {
         match self {
             Claimed::Yes => sys::DDI_INTR_CLAIMED,
             Claimed::No => sys::DDI_INTR_UNCLAIMED,

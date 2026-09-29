@@ -18,10 +18,20 @@ global-alloc-sleep = []
 # checked against illumos gate cda5b9a49f and meaningful only on a kernel
 # of that commit; see docs/DESIGN.md section 4. Enables ddi::private.
 unstable-gate-cda5b9a49f = ["dep:illumos-kernel-private-sys", "illumos-kernel-private-sys/unstable-gate-cda5b9a49f"]
+# The safe wrapper over the virtio framework (misc/virtio), from the private
+# crate illumos-kernel-private-virtio-sys, checked against the same gate
+# commit. Enables ddi::private::virtio; a driver built with it is linked
+# with -N misc/virtio.
+unstable-gate-cda5b9a49f-virtio = [
+  "unstable-gate-cda5b9a49f",
+  "dep:illumos-kernel-private-virtio-sys",
+  "illumos-kernel-private-virtio-sys/unstable-gate-cda5b9a49f",
+]
 
 [dependencies]
 ddi-sys.workspace = true
 illumos-kernel-private-sys = { workspace = true, optional = true }
+illumos-kernel-private-virtio-sys = { workspace = true, optional = true }
 zerocopy.workspace = true
 
 [package.metadata.kmod]

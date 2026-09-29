@@ -8,3 +8,5 @@
 //! break with `unsafe` or with a forged token.
 
 pub mod fd;
+#[cfg(feature = "unstable-gate-cda5b9a49f-virtio")]
+pub mod virtio;
