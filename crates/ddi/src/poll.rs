@@ -26,7 +26,8 @@
 //!   case and cannot forget it.
 //!
 //! A head is usually allocated with [`KBox::pin`](crate::KBox::pin) when
-//! the file is opened and dropped in `close(9E)`.
+//! the file is opened and dropped in `close(9E)`, or kept for the lifetime
+//! of the instance in a [`PollHeads`] array and cleaned in `close(9E)`.
 
 use core::cell::UnsafeCell;
 use core::marker::PhantomPinned;
@@ -164,6 +165,18 @@ impl PollHead {
     }
 }
 
+impl PollHead {
+    /// Detaches every poller with `pollhead_clean(9F)` without freeing the
+    /// head, for a head that is reused: a driver whose heads outlive the
+    /// files that poll them (see [`PollHeads`]) cleans a file's head in
+    /// `close(9E)`. User or kernel context.
+    pub fn clean(self: Pin<&Self>) {
+        // SAFETY: the head is pinned and valid; pollhead_clean(9F) leaves it
+        // with no pollers, ready for the next registration.
+        unsafe { sys::pollhead_clean(self.ph.get()) };
+    }
+}
+
 impl Default for PollHead {
     fn default() -> Self {
         Self::new()
@@ -176,6 +189,74 @@ impl Drop for PollHead {
         // into it. pollhead_clean(9F) may be called from user or kernel
         // context, which is where values are dropped.
         unsafe { sys::pollhead_clean(self.ph.get()) };
+    }
+}
+
+/// A fixed number of pollheads in one `kmem_zalloc(9F)` allocation that
+/// never moves, for a driver that keeps one head per minor number for the
+/// lifetime of the instance. Because the heads outlive the files, a
+/// wakeup that races with a file's close (an interrupt that queued an
+/// event just before) finds a valid head, cleaned or reused, rather than
+/// freed memory. Dropping the array cleans and frees every head.
+pub struct PollHeads {
+    ptr: NonNull<PollHead>,
+    len: usize,
+}
+
+// SAFETY: the heads are Send and Sync, and the array only hands out
+// shared, pinned references to them.
+unsafe impl Send for PollHeads {}
+// SAFETY: as above.
+unsafe impl Sync for PollHeads {}
+
+// kmem_zalloc(9F) aligns to 8 bytes.
+const _: () = assert!(core::mem::align_of::<PollHead>() <= 8);
+
+impl PollHeads {
+    /// Allocates `len` heads with `KM_SLEEP`; all-zero memory is a valid
+    /// head with no pollers.
+    pub fn new(len: usize, _ctx: &crate::Sleepable) -> PollHeads {
+        let bytes = len.max(1).saturating_mul(core::mem::size_of::<PollHead>());
+        // SAFETY: KM_SLEEP allocations do not fail; the memory is zeroed,
+        // which is the initial state of a struct pollhead.
+        let raw = unsafe { sys::kmem_zalloc(bytes, sys::KM_SLEEP) } as *mut PollHead;
+        match NonNull::new(raw) {
+            Some(ptr) => PollHeads { ptr, len },
+            // SAFETY: kmem_zalloc(9F): "KM_SLEEP ... success guaranteed".
+            None => unsafe { sys::panic(c"PollHeads::new: kmem_zalloc(KM_SLEEP) returned NULL".as_ptr()) },
+        }
+    }
+
+    /// The number of heads.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether there are no heads.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Head `i`, pinned: the allocation never moves while the array lives.
+    pub fn get(&self, i: usize) -> Option<Pin<&PollHead>> {
+        if i >= self.len {
+            return None;
+        }
+        // SAFETY: i is in bounds of the allocation, which holds initialised
+        // heads (zeroed) and is neither moved nor freed before drop.
+        Some(unsafe { Pin::new_unchecked(&*self.ptr.as_ptr().add(i)) })
+    }
+}
+
+impl Drop for PollHeads {
+    fn drop(&mut self) {
+        for i in 0..self.len {
+            // SAFETY: in bounds; each head is dropped once, which cleans it.
+            unsafe { core::ptr::drop_in_place(self.ptr.as_ptr().add(i)) };
+        }
+        let bytes = self.len.max(1).saturating_mul(core::mem::size_of::<PollHead>());
+        // SAFETY: the allocation from new, with its size.
+        unsafe { sys::kmem_free(self.ptr.as_ptr().cast(), bytes) };
     }
 }
 

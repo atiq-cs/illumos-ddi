@@ -439,7 +439,10 @@ moves or is freed while registered leaves dangling pointers for
 its registration can only be taken from a `Pin<&PollHead>` (a
 `compile_fail` doctest checks the unpinned form), and its destructor calls
 `pollhead_clean(9F)`; pinning guarantees that the destructor runs before
-the memory is reused. `KBox::pin` allocates a pinned head. The method
+the memory is reused. `KBox::pin` allocates a pinned head; `PollHeads` is a
+fixed array of heads that lives as long as the instance, for drivers whose
+wakeups (from interrupts) can race with a file's close: the head of a
+closed file is cleaned with `PollHead::clean`, never freed early. The method
 always returns the registration together with the ready events, and the
 glue decides whether the kernel receives it (nothing ready and `anyyet`
 zero, or `POLLET` requested), so a driver cannot leave a poller without a
