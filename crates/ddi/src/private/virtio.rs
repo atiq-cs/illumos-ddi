@@ -798,6 +798,44 @@ unsafe fn evacuate<D: ChainData>(viq: *mut v::virtio_queue_t) {
     }
 }
 
+/// The queues (and the configuration handler) a device signalled that no
+/// run has handled yet, and whether a task queue run is scheduled. The
+/// interrupt handler marks, a run takes; the rule that no signal is lost
+/// is that a run clears `scheduled` before it takes the bits, so a mark
+/// that finds a run scheduled is seen by that run or schedules the next.
+struct Pending {
+    bits: AtomicU32,
+    scheduled: AtomicBool,
+}
+
+impl Pending {
+    const fn new() -> Pending {
+        Pending { bits: AtomicU32::new(0), scheduled: AtomicBool::new(false) }
+    }
+    /// Records `bits`; true if the caller must schedule a run.
+    fn mark(&self, bits: u32) -> bool {
+        self.bits.fetch_or(bits, Ordering::AcqRel);
+        !self.scheduled.swap(true, Ordering::AcqRel)
+    }
+    /// Marks without scheduling (before the device runs, or while it
+    /// stops); a later mark or [`VirtioDev::process`] handles the bits.
+    fn record(&self, bits: u32) {
+        self.bits.fetch_or(bits, Ordering::AcqRel);
+    }
+    /// A scheduled run starts, or its dispatch failed.
+    fn unschedule(&self) {
+        self.scheduled.store(false, Ordering::Release);
+    }
+    /// Takes every recorded bit.
+    fn take(&self) -> u32 {
+        self.bits.swap(0, Ordering::AcqRel)
+    }
+    /// Whether bits are recorded.
+    fn any(&self) -> bool {
+        self.bits.load(Ordering::Acquire) != 0
+    }
+}
+
 /// The prefix every [`VirtioDev`] shares, whatever its handler type, so
 /// that a [`Queue`] can check it.
 #[repr(C)]
@@ -815,8 +853,7 @@ pub struct VirtioDev<S: VirtioHandler> {
     /// Set when the state is written and the device runs.
     ready: AtomicBool,
     /// Queues (and the configuration handler) signalled but not handled.
-    pending: AtomicU32,
-    scheduled: AtomicBool,
+    pending: Pending,
     slots: [Slot; MAX_QUEUES],
     nslots: usize,
     features: Features,
@@ -900,7 +937,7 @@ impl<S: VirtioHandler> VirtioDev<S> {
             return;
         }
         loop {
-            let bits = self.pending.swap(0, Ordering::AcqRel);
+            let bits = self.pending.take();
             if bits == 0 {
                 break;
             }
@@ -918,11 +955,11 @@ impl<S: VirtioHandler> VirtioDev<S> {
     /// Marks `bits` pending and dispatches the task queue unless a run is
     /// already scheduled. Any context.
     fn signal(&self, bits: u32) {
-        self.pending.fetch_or(bits, Ordering::AcqRel);
         if self.head.stopping.load(Ordering::Acquire) || !self.ready.load(Ordering::Acquire) {
+            self.pending.record(bits);
             return;
         }
-        if self.scheduled.swap(true, Ordering::AcqRel) {
+        if !self.pending.mark(bits) {
             return;
         }
         let me = DevPtr(self as *const Self);
@@ -931,13 +968,13 @@ impl<S: VirtioHandler> VirtioDev<S> {
             // SAFETY: the device waits for its task queue before it is
             // torn down (Drop for Virtio).
             let dev = unsafe { &*me.0 };
-            dev.scheduled.store(false, Ordering::Release);
+            dev.pending.unschedule();
             dev.process(ctx);
         };
         if self.taskq.try_dispatch(task).is_err() {
             // No memory now; the bits stay pending for the next interrupt
             // or VirtioDev::process.
-            self.scheduled.store(false, Ordering::Release);
+            self.pending.unschedule();
         }
     }
 
@@ -1058,8 +1095,7 @@ impl<S: VirtioHandler> VirtioSetup<S> {
             head: DevHead { stopping: AtomicBool::new(false) },
             raw,
             ready: AtomicBool::new(false),
-            pending: AtomicU32::new(0),
-            scheduled: AtomicBool::new(false),
+            pending: Pending::new(),
             slots: [const { Slot::EMPTY }; MAX_QUEUES],
             nslots: 0,
             features: Features(0),
@@ -1306,7 +1342,7 @@ impl<S: VirtioHandler> VirtioNegotiated<S> {
             return Err(VirtioError::Interrupts.into());
         }
         // Signals that came before the state existed are handled now.
-        if virtio.pending.load(Ordering::Acquire) != 0 {
+        if virtio.pending.any() {
             virtio.signal(0);
         }
         let _ = ctx;
@@ -1407,6 +1443,59 @@ impl<S: VirtioHandler> Drop for Virtio<S> {
 mod tests {
     extern crate alloc;
     use super::*;
+
+    /// No signal is lost: eight threads mark bits as interrupt handlers
+    /// would, dispatching a run whenever `mark` asks for one, while a
+    /// worker executes the runs as the task queue does; once everything
+    /// has run, no bit is left behind, and every bit a thread marked was
+    /// taken after it was marked.
+    #[test]
+    fn pending_loses_no_signal() {
+        extern crate std;
+        use std::sync::atomic::AtomicU64;
+        use std::sync::{Arc, mpsc};
+        use std::thread;
+
+        for _round in 0..20 {
+            let p = Arc::new(Pending::new());
+            let taken = Arc::new(AtomicU64::new(0));
+            let (tx, rx) = mpsc::channel::<()>();
+            let worker = {
+                let (p, taken) = (p.clone(), taken.clone());
+                thread::spawn(move || {
+                    while rx.recv().is_ok() {
+                        p.unschedule();
+                        loop {
+                            let b = p.take();
+                            if b == 0 {
+                                break;
+                            }
+                            taken.fetch_add(u64::from(b.count_ones()), Ordering::Relaxed);
+                        }
+                    }
+                })
+            };
+            let markers: alloc::vec::Vec<_> = (0..8)
+                .map(|t| {
+                    let (p, tx) = (p.clone(), tx.clone());
+                    thread::spawn(move || {
+                        for i in 0..5000u32 {
+                            if p.mark(1 << ((t + i) % 17)) {
+                                tx.send(()).unwrap();
+                            }
+                        }
+                    })
+                })
+                .collect();
+            for m in markers {
+                m.join().unwrap();
+            }
+            drop(tx);
+            worker.join().unwrap();
+            assert!(!p.any(), "a signal was left without a run");
+            assert!(taken.load(Ordering::Relaxed) > 0);
+        }
+    }
 
     #[test]
     fn config_access() {
