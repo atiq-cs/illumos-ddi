@@ -79,6 +79,9 @@
 //!   driver binds to has that much configuration; offsets beyond it are
 //!   refused with [`VirtioError::Range`].
 //! * [`Chain::raw`] appends a bus address that the caller vouches for.
+//! * A [`VirtioDma`] is not tied to the attach it was allocated in; one
+//!   kept past detach frees a DMA handle of a detached node when dropped
+//!   (the leak-class limit of `OwnNode`, `docs/DESIGN.md` section 5.12).
 //! * At `cda5b9a49f`, `virtio_queue_alloc` returns with the framework's
 //!   mutex held when the device reports an invalid notification offset
 //!   (fixed upstream by `f575c89ce7`); the next call into the framework on
@@ -779,6 +782,11 @@ impl<D: ChainData> Queue<D> {
     }
 }
 
+/// Whether queue index `index` is not among `used`.
+fn queue_index_free(mut used: impl Iterator<Item = u16>, index: u16) -> bool {
+    !used.any(|u| u == index)
+}
+
 /// Drops the requests of the chains in flight on `viq` after a shutdown.
 ///
 /// # Safety
@@ -1017,7 +1025,8 @@ unsafe extern "C" fn config_intr<S: VirtioHandler>(arg1: sys::caddr_t, _arg2: sy
 
 /// Tears the framework object down after a failed initialisation.
 fn fail(raw: NonNull<v::virtio_t>) {
-    // SAFETY: no chain was ever submitted (only a running Virtio submits),
+    // SAFETY: no chain was ever submitted: queues are reachable only
+    // through a running Virtio (not through VirtioNegotiated or InitView),
     // so no queue has one in flight; `failed` tells the device.
     unsafe { v::virtio_fini(raw.as_ptr(), 1) }
 }
@@ -1025,7 +1034,7 @@ fn fail(raw: NonNull<v::virtio_t>) {
 /// Phase 1: the device is found and reset; features and configuration can
 /// be read.
 pub struct VirtioSetup<S: VirtioHandler> {
-    dev: Option<KBox<VirtioDev<S>>>,
+    dev: ManuallyDrop<KBox<VirtioDev<S>>>,
 }
 
 impl<S: VirtioHandler> sealed::Sealed for VirtioSetup<S> {}
@@ -1037,11 +1046,14 @@ impl<S: VirtioHandler> DmaSource for VirtioSetup<S> {
 
 impl<S: VirtioHandler> VirtioSetup<S> {
     fn dev(&self) -> &VirtioDev<S> {
-        match &self.dev {
-            Some(d) => d,
-            // Only taken by Drop and by the transitions, which consume self.
-            None => unreachable!(),
-        }
+        &self.dev
+    }
+
+    /// Takes the device record out of a phase that ends here.
+    fn into_dev(self) -> KBox<VirtioDev<S>> {
+        let mut me = ManuallyDrop::new(self);
+        // SAFETY: taken once; `me` is never dropped.
+        unsafe { ManuallyDrop::take(&mut me.dev) }
     }
 
     /// Starts the initialisation of the virtio device `node` with
@@ -1106,7 +1118,7 @@ impl<S: VirtioHandler> VirtioSetup<S> {
         };
         let mut dev = KBox::new(dev, ctx);
         dev.features = all_features(raw);
-        Ok(VirtioSetup { dev: Some(dev) })
+        Ok(VirtioSetup { dev: ManuallyDrop::new(dev) })
     }
 
     /// The device's features.
@@ -1127,8 +1139,8 @@ impl<S: VirtioHandler> VirtioSetup<S> {
     /// Negotiates `wanted` (and indirect descriptors if `allow_indirect`;
     /// the framework adds `VIRTIO_F_VERSION_1` on the modern interface).
     /// The device keeps the features both sides have.
-    pub fn negotiate(mut self, wanted: Features, allow_indirect: bool) -> Result<VirtioNegotiated<S>, VirtioError> {
-        let Some(mut dev) = self.dev.take() else { return Err(VirtioError::Init) };
+    pub fn negotiate(self, wanted: Features, allow_indirect: bool) -> Result<VirtioNegotiated<S>, VirtioError> {
+        let mut dev = self.into_dev();
         // SAFETY: a live framework object in its initialisation phase.
         let ok = truth(unsafe { v::virtio_init_features(dev.raw.as_ptr(), wanted.0, boolean(allow_indirect)) });
         if !ok {
@@ -1137,7 +1149,7 @@ impl<S: VirtioHandler> VirtioSetup<S> {
             return Err(VirtioError::Features);
         }
         dev.features = all_features(dev.raw);
-        Ok(VirtioNegotiated { dev: Some(dev) })
+        Ok(VirtioNegotiated { dev: ManuallyDrop::new(dev) })
     }
 }
 
@@ -1154,10 +1166,10 @@ fn forget_dev<S: VirtioHandler>(dev: KBox<VirtioDev<S>>) {
 
 impl<S: VirtioHandler> Drop for VirtioSetup<S> {
     fn drop(&mut self) {
-        if let Some(dev) = self.dev.take() {
-            fail(dev.raw);
-            forget_dev(dev);
-        }
+        // SAFETY: taken once, in drop; the transitions do not drop self.
+        let dev = unsafe { ManuallyDrop::take(&mut self.dev) };
+        fail(dev.raw);
+        forget_dev(dev);
     }
 }
 
@@ -1175,7 +1187,7 @@ fn all_features(raw: NonNull<v::virtio_t>) -> Features {
 
 /// Phase 2: the features are negotiated; queues are allocated.
 pub struct VirtioNegotiated<S: VirtioHandler> {
-    dev: Option<KBox<VirtioDev<S>>>,
+    dev: ManuallyDrop<KBox<VirtioDev<S>>>,
 }
 
 impl<S: VirtioHandler> sealed::Sealed for VirtioNegotiated<S> {}
@@ -1187,10 +1199,14 @@ impl<S: VirtioHandler> DmaSource for VirtioNegotiated<S> {
 
 impl<S: VirtioHandler> VirtioNegotiated<S> {
     fn dev(&self) -> &VirtioDev<S> {
-        match &self.dev {
-            Some(d) => d,
-            None => unreachable!(),
-        }
+        &self.dev
+    }
+
+    /// Takes the device record out of a phase that ends here.
+    fn into_dev(self) -> KBox<VirtioDev<S>> {
+        let mut me = ManuallyDrop::new(self);
+        // SAFETY: taken once; `me` is never dropped.
+        unsafe { ManuallyDrop::take(&mut me.dev) }
     }
 
     /// The negotiated features.
@@ -1216,12 +1232,21 @@ impl<S: VirtioHandler> VirtioNegotiated<S> {
         force_direct: bool,
         _ctx: &Sleepable,
     ) -> Result<QueueId<D>, VirtioError> {
-        let Some(dev) = self.dev.as_mut() else { return Err(VirtioError::Init) };
+        let dev = &mut **self.dev;
         let i = dev.nslots;
         if i >= MAX_QUEUES || i >= 31 {
             return Err(VirtioError::TooManyQueues);
         }
-        let owner = &**dev as *const VirtioDev<S> as *const c_void;
+        // The framework notices a repeated index only after it has
+        // programmed the device: its error path frees the new queue with
+        // virtio_queue_free, which disables the index and zeroes its ring
+        // addresses, those of the queue already allocated there, and
+        // virtio_init_complete would then enable that queue at bus
+        // address 0. So a repeated index is refused here, first.
+        if !queue_index_free(dev.slots.iter().take(dev.nslots).map(|s| s.index), index) {
+            return Err(VirtioError::Queue);
+        }
+        let owner = &*dev as *const VirtioDev<S> as *const c_void;
         let raw = dev.raw;
         let Some(slot) = dev.slots.get_mut(i) else { return Err(VirtioError::TooManyQueues) };
         slot.index = index;
@@ -1290,12 +1315,12 @@ impl<S: VirtioHandler> VirtioNegotiated<S> {
     ///     let _ = v.alloc_queue::<ddi::KBox<u8>>(2, c"early", core::num::NonZeroU32::MIN, false, ctx);
     /// }
     /// ```
-    pub fn complete<E, F>(mut self, intr: &[IntrKind], init: F, ctx: &Sleepable) -> Result<Virtio<S>, E>
+    pub fn complete<E, F>(self, intr: &[IntrKind], init: F, ctx: &Sleepable) -> Result<Virtio<S>, E>
     where
         E: From<VirtioError>,
         F: FnOnce(InitView<'_, S>, Option<IntrPriority>) -> Result<S, E>,
     {
-        let Some(mut dev) = self.dev.take() else { return Err(VirtioError::Init.into()) };
+        let mut dev = self.into_dev();
         let raw = dev.raw;
         if S::CONFIG_CHANGE {
             let arg = &*dev as *const VirtioDev<S> as *mut c_void;
@@ -1352,15 +1377,48 @@ impl<S: VirtioHandler> VirtioNegotiated<S> {
 
 impl<S: VirtioHandler> Drop for VirtioNegotiated<S> {
     fn drop(&mut self) {
-        if let Some(dev) = self.dev.take() {
-            fail(dev.raw);
-            forget_dev(dev);
-        }
+        // SAFETY: taken once, in drop; `complete` does not drop self.
+        let dev = unsafe { ManuallyDrop::take(&mut self.dev) };
+        fail(dev.raw);
+        forget_dev(dev);
     }
 }
 
 /// The device while [`VirtioNegotiated::complete`] builds the driver's
-/// state: queues, configuration and DMA allocation, but no state yet.
+/// state: configuration and DMA allocation, but neither the state nor the
+/// queues. A request submitted here could still be in flight if the state
+/// cannot be built, and `virtio_fini` `VERIFY`s that no chain is; so the
+/// queues are reachable only once the device runs:
+///
+/// ```compile_fail,E0599
+/// use ddi::private::virtio::{InitView, QueueId, VirtioConfig, VirtioDev, VirtioHandler};
+/// # struct Cfg;
+/// # unsafe impl VirtioConfig for Cfg { const SIZE: usize = 16; }
+/// # struct S;
+/// # impl VirtioHandler for S {
+/// #     type Config = Cfg;
+/// #     fn queue_work(&self, _: &VirtioDev<S>, _: u16, _: &ddi::Sleepable) {}
+/// # }
+/// fn early(view: InitView<'_, S>, id: QueueId<ddi::KBox<u8>>) {
+///     let _ = view.queue(id);
+/// }
+/// ```
+///
+/// The running device has them:
+///
+/// ```no_run
+/// use ddi::private::virtio::{QueueId, Virtio, VirtioConfig, VirtioDev, VirtioHandler};
+/// # struct Cfg;
+/// # unsafe impl VirtioConfig for Cfg { const SIZE: usize = 16; }
+/// # struct S;
+/// # impl VirtioHandler for S {
+/// #     type Config = Cfg;
+/// #     fn queue_work(&self, _: &VirtioDev<S>, _: u16, _: &ddi::Sleepable) {}
+/// # }
+/// fn running(v: &Virtio<S>, id: QueueId<ddi::KBox<u8>>) {
+///     let _ = v.queue(id);
+/// }
+/// ```
 pub struct InitView<'a, S: VirtioHandler> {
     dev: &'a VirtioDev<S>,
 }
@@ -1373,10 +1431,6 @@ impl<S: VirtioHandler> DmaSource for InitView<'_, S> {
 }
 
 impl<'a, S: VirtioHandler> InitView<'a, S> {
-    /// See [`VirtioDev::queue`].
-    pub fn queue<D: ChainData>(&self, id: QueueId<D>) -> Option<&'a Queue<D>> {
-        self.dev.queue(id)
-    }
     /// See [`VirtioDev::config`].
     pub fn config(&self) -> ConfigMut<'a, S::Config> {
         self.dev.config()
@@ -1495,6 +1549,14 @@ mod tests {
             assert!(!p.any(), "a signal was left without a run");
             assert!(taken.load(Ordering::Relaxed) > 0);
         }
+    }
+
+    #[test]
+    fn repeated_queue_index_refused() {
+        assert!(queue_index_free([].into_iter(), 0));
+        assert!(queue_index_free([0u16, 1].into_iter(), 2));
+        assert!(!queue_index_free([0u16, 1].into_iter(), 1));
+        assert!(!queue_index_free([7u16].into_iter(), 7));
     }
 
     #[test]

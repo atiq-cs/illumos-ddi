@@ -852,6 +852,8 @@ was seen:
 | a chain is submitted with at least one descriptor, once, and not freed while in flight | `avl_add` panic (duplicate head), use after free | chains are never a driver value: `Queue::submit` builds, submits and hands the chain to the queue, `Queue::poll` frees it | `VirtioError::EmptyChain` |
 | buffers named by a chain stay allocated while the device uses them | device DMA into freed memory | the chain can only name `VirtioDma` reached through the request (`for<'a> FnOnce(&'a D::Target, &mut Chain<'a>)`), and the queue owns the request until `poll`; `ChainData` is an `unsafe` trait for the pointer types that keep their target alive | `compile_fail,E0597` doctest (a buffer outside the request), compiling twin |
 | `virtio_queue_evacuate` only after `virtio_shutdown`; `virtio_fini` only with no chain in flight | `CE_PANIC`; `VERIFY` panic | `Drop for Virtio` disables interrupts, waits for the task queue, shuts down, evacuates every queue (dropping the requests with their types), drops the state, then calls `virtio_fini` | a drop in interrupt context leaks with a warning (`servicing_interrupt`) |
+| no chain in flight when initialisation fails (`virtio_fini` after a failed `complete`) | `VERIFY` panic | queues are reachable only through the running `Virtio`: neither `VirtioNegotiated` nor the `InitView` that the state's constructor gets hands out a `Queue` | `compile_fail,E0599` doctest on `InitView`, compiling twin on `Virtio` (found by the R4 review, before any run) |
+| a queue index is allocated once | the framework's duplicate-index error path runs `virtio_queue_free` on the new queue, which disables the index and zeroes its ring addresses, the live queue's; `virtio_init_complete` then enables that queue at bus address 0 (device DMA to physical page 0) | none (indexes are plain numbers) | `alloc_queue` refuses a repeated index (`VirtioError::Queue`) before calling the framework; host test (found by the R4 review, before any run) |
 | `virtio_dma_va`, `virtio_dma_cookie_pa` in bounds | `VERIFY` panic | `VirtioDma` gives no references; `write`, `read`, `zero` and `Chain::dma` check ranges, `cookies` iterates to the count | `VirtioError::Range`; host test of the range and cookie-splitting logic |
 | kmem flags `KM_SLEEP` or `KM_NOSLEEP` only | panic | the flag comes from `Option<&Sleepable>` | none needed |
 | `virtio_chain_append` direction | panic | `Direction` enum | none needed |
@@ -864,7 +866,10 @@ Linux drivers complete requests from a work item. A driver therefore
 takes no lock at interrupt priority. One rule stays with the device: at
 `cda5b9a49f`, `virtio_queue_alloc` returns with the framework's mutex held
 if the device reports an invalid notification offset (fixed upstream by
-`f575c89ce7`).
+`f575c89ce7`). And, as for `DmaHandle`, nothing ties a `VirtioDma` to the
+attach it was allocated in: one kept past detach (in a static, say)
+frees a DMA handle of a detached node when it is finally dropped; the
+same leak-class limit as for `OwnNode` in section 5.12.
 
 ## 6. Build and link model
 
