@@ -265,7 +265,8 @@ checked against.
 | `ddi-ktest-sys` | `ktest.h` | `ktest_*(9F)` | `drv/ktest` | none | Volatile |
 | `ddi-blkdev-sys` | `blkdev.h` | none; the header and its comments are all there is | `drv/blkdev` | none | Planned. Committed by convention but undocumented, so the first job is to write `blkdev(9E)` upstream |
 | `ddi-cmlb-sys` | `cmlb.h` | none | `misc/cmlb` | none | Planned, private by omission |
-| `illumos-kernel-private-sys` | Since 29 September 2026: `file.h`/`fio.c` (`file_t`, `falloc`, `unfalloc`, `setf`, `getf`, `releasef`, `f_setfd_or`), `vnode.h` (the public prefix of `vnode_t`, `fop_open`, `fop_close`, `vn_copypath`, `vn_rele`), `snode.h` (`makespecvp`, `specfind`), `disp.h` (`servicing_interrupt`). Planned: `virtio.h` (`io/virtio/`), `taskq.h` (raw), `zone.h`, items from `esunddi.h` | none; items cite the gate source line | `fs/specfs` | none | Private, pinned to gate `cda5b9a49f`, empty unless built with `--features unstable-gate-cda5b9a49f` |
+| `illumos-kernel-private-sys` | Since 29 September 2026: `file.h`/`fio.c` (`file_t`, `falloc`, `unfalloc`, `setf`, `getf`, `releasef`, `f_setfd_or`), `vnode.h` (the public prefix of `vnode_t`, `fop_open`, `fop_close`, `vn_copypath`, `vn_rele`), `snode.h` (`makespecvp`, `specfind`), `disp.h` (`servicing_interrupt`). Planned: `taskq.h` (raw), `zone.h`, items from `esunddi.h` | none; items cite the gate source line | `fs/specfs` | none | Private, pinned to gate `cda5b9a49f`, empty unless built with `--features unstable-gate-cda5b9a49f` |
+| `illumos-kernel-private-virtio-sys` | Since 29 September 2026: the virtio framework, `io/virtio/virtio.h` (every function it declares, the four opaque types, `virtio_direction_t`) and two feature bits of `virtio_spec.h` | none; items cite the gate source line | `misc/virtio` | none | Private, pinned to gate `cda5b9a49f`, empty unless built with `--features unstable-gate-cda5b9a49f` |
 
 The private tier has its first committed consumer. On 27 September 2026
 the owner decided to build a Rust DRM core and a Rust virtio-gpu driver on
@@ -306,6 +307,16 @@ the two specfs functions that give a driver's own minor number a file
 - Safe wrappers live in the `ddi` crate under `ddi::private`, behind the
   `ddi` feature of the same name. A Committed crate never declares a
   private symbol.
+- A private interface family with a kernel module of its own gets a
+  private crate of its own, by the boundary rule above: the virtio
+  framework is `illumos-kernel-private-virtio-sys` (module `misc/virtio`),
+  so that only drivers of virtio devices are linked with
+  `-N misc/virtio`. Its safe wrapper is `ddi::private::virtio`, behind the
+  `ddi` feature `unstable-gate-cda5b9a49f-virtio`, which implies
+  `unstable-gate-cda5b9a49f`. The framework changed after `cda5b9a49f`
+  (`433e6bede6`, `f575c89ce7`, `36d8c52c14`), so its citations are checked
+  against a checkout of `cda5b9a49f` itself; against a newer gate
+  `lint-man` reports them as moved, which is the point of the check.
 
 The earlier plan had separate crates for UFM, PCI, LDI and STREAMS and
 Cargo features for registers, interrupts, DMA and fault management inside
@@ -822,6 +833,39 @@ Panics prevented:
 | 2026-09-29 | `BAD TRAP: type=e (#pf Page fault)`, NULL pointer dereference at `addr=0x10` in `segdev_create+0xe4`, on the first `mmap(2)` of a dma-buf descriptor (illumos `cda5b9a49f`) | `ddi::private::fd::NewFd::open` made the descriptor's vnode with `makespecvp`, which gives it no path (`v_path` is `vn_vpath_empty`). `segdev_create` looks the mapped device's vnode up with `specfind`, which only returns vnodes whose path is visible in the caller's zone, and dereferences the NULL it got (`VTOCVP(sdp->vp)`). The same happens for any devmap driver when a descriptor is passed into another zone and mapped there. | `IoctlArg` records the device number of the ioctl, and only the glue can set it (`IoctlArg::from_entry` is crate-private); `NewFd::open` finds the caller's own file with `specfind` for that number and copies its path to the new vnode (`vn_copypath`). | `NewFd::open` refuses (`EINVAL`) an argument made with `IoctlArg::new` and a caller whose file has no visible vnode; with the private tier, the `devmap(9E)` glue refuses (`ENXIO`) a mapping of a device `specfind` cannot find, before the framework dereferences it. | `compile_fail` doctest on `IoctlArg` (`from_entry` outside the crate, E0624, with a compiling twin for `new`); `rselftest` built with `private-gate`, ioctl `RSELFTEST_IOC_ANONFD`: "a forged argument is refused" and the descriptor it makes is the driver's own minor, close-on-exec, read-only; illumos-drm's R2 test maps dma-bufs | Crash dump analysed with `mdb` on the test guest: the mapped vnode had `v_path` = `vn_vpath_empty`; illumos-drm pull request for R2 (WI-454), whose body links the dump and the logs |
 | 2026-09-29 (review, no panic yet) | A head freed in interrupt context: dropping a poll head calls `pollhead_clean(9F)`, which is for user and kernel context only, and a pinned boxed head could be moved into a timeout or a soft interrupt handler and dropped there. | A bare `PollHead` is `!Send`, so it is dropped on the thread that owns it; heads that cross threads live in a `PollBox` or a `PollHeads` array, which `PollBox::release` (with the `Sleepable` token) or the owner's thread context frees. | An implicit drop of a `PollBox` or a `PollHeads` in interrupt context leaks the heads with a warning instead of cleaning them there (detected with the private tier's `servicing_interrupt`; without it the drop cleans unconditionally), counted by `ddi::poll::leaked_heads`. | `compile_fail` doctest on `ddi::poll` (a `Pin<KBox<PollHead>>` in a soft interrupt handler's state, E0277, with a compiling twin for `PollBox`); `rselftest` (`private-gate`): a `PollBox` released with the token is not leaked, a `PollBox` and a two-head `PollHeads` dropped in a soft interrupt are | Review of illumos-drm R2 (WI-454) |
 
+### 5.13 The virtio framework
+
+`ddi::private::virtio` wraps the gate's virtio framework
+(`uts/common/io/virtio`) for drivers of virtio devices; the first is the
+virtio-gpu driver of illumos-drm (milestone R4). The framework has an
+initialisation protocol and `VERIFY`s behind it, and each of them is a
+type here, decided against the source of `cda5b9a49f`, before any panic
+was seen:
+
+| Framework rule (`cda5b9a49f`) | What happens on misuse | Type rule | Guard or test |
+| --- | --- | --- | --- |
+| `virtio_init` maps registers, and the framework later allocates DMA handles and interrupts, against the node it is given | the root node or another driver's node reaches `pci_config_setup(9F)`, `ddi_regs_map_setup(9F)` and `ddi_intr_alloc(9F)` | `VirtioSetup::init` takes `&OwnNode` | the `OwnNode` guard (`VirtioError::NotOwnNode`); `compile_fail,E0308` doctest for a `DevInfo`, compiling twin |
+| queues only before `virtio_init_complete` | `NULL` with a warning | `alloc_queue` exists only on `VirtioNegotiated`, the phase between negotiation and completion | `compile_fail,E0599` doctest on `Virtio`, compiling twin on `VirtioNegotiated` |
+| `virtio_register_cfgchange_handler` before interrupts are added, once | `VERIFY` panic | registered by `VirtioNegotiated::complete` when `VirtioHandler::CONFIG_CHANGE` is set, before `virtio_init_complete`; no method for it | none needed |
+| `virtio_init_complete` once | `VERIFY` panic | `complete` consumes the phase | none needed |
+| `virtio_intr_pri` only once interrupts were added (a queue with a handler or a configuration handler) | `VERIFY` panic | the priority is computed once in `complete`, only when queues or the handler exist, and handed to the state's constructor | high-level priorities refused (`VirtioError::HighLevel`) |
+| a chain is submitted with at least one descriptor, once, and not freed while in flight | `avl_add` panic (duplicate head), use after free | chains are never a driver value: `Queue::submit` builds, submits and hands the chain to the queue, `Queue::poll` frees it | `VirtioError::EmptyChain` |
+| buffers named by a chain stay allocated while the device uses them | device DMA into freed memory | the chain can only name `VirtioDma` reached through the request (`for<'a> FnOnce(&'a D::Target, &mut Chain<'a>)`), and the queue owns the request until `poll`; `ChainData` is an `unsafe` trait for the pointer types that keep their target alive | `compile_fail,E0597` doctest (a buffer outside the request), compiling twin |
+| `virtio_queue_evacuate` only after `virtio_shutdown`; `virtio_fini` only with no chain in flight | `CE_PANIC`; `VERIFY` panic | `Drop for Virtio` disables interrupts, waits for the task queue, shuts down, evacuates every queue (dropping the requests with their types), drops the state, then calls `virtio_fini` | a drop in interrupt context leaks with a warning (`servicing_interrupt`) |
+| `virtio_dma_va`, `virtio_dma_cookie_pa` in bounds | `VERIFY` panic | `VirtioDma` gives no references; `write`, `read`, `zero` and `Chain::dma` check ranges, `cookies` iterates to the count | `VirtioError::Range`; host test of the range and cookie-splitting logic |
+| kmem flags `KM_SLEEP` or `KM_NOSLEEP` only | panic | the flag comes from `Option<&Sleepable>` | none needed |
+| `virtio_chain_append` direction | panic | `Direction` enum | none needed |
+| device configuration reads inside the mapped region | page fault | offsets checked against `VirtioConfig::SIZE`, an `unsafe` trait the driver implements for its device type, and aligned | `VirtioError::Range`; host test |
+
+Queue interrupts are hardware interrupts; the wrapper's handler only
+records the queue and dispatches the device's task queue, which calls the
+driver's `VirtioHandler::queue_work` with the `Sleepable` token, as
+Linux drivers complete requests from a work item. A driver therefore
+takes no lock at interrupt priority. One rule stays with the device: at
+`cda5b9a49f`, `virtio_queue_alloc` returns with the framework's mutex held
+if the device reports an invalid notification offset (fixed upstream by
+`f575c89ce7`).
+
 ## 6. Build and link model
 
 The two steps look like this:
@@ -882,6 +926,7 @@ illumos-ddi/
   crates/ddi-gld-sys/        GLDv2 (misc/gld)
   crates/ddi-ktest-sys/      kernel test framework (drv/ktest)
   crates/illumos-kernel-private-sys/  private interfaces pinned to one gate commit (feature-gated)
+  crates/illumos-kernel-private-virtio-sys/  the virtio framework (misc/virtio), private, same gate commit
   crates/ddi/                core safe layer, including the module! macro; ddi::private behind the same feature
   examples/rnull/            pseudo char driver: read gives EOF, write discards, three ioctls
   examples/rselftest/        pseudo driver that runs a self-test of the safe layer in the kernel

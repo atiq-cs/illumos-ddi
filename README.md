@@ -66,7 +66,14 @@ ioctl. The declarations were checked against one gate commit, and the
 crate is empty unless the feature naming it, `unstable-gate-cda5b9a49f`,
 is enabled; each item cites the gate source line instead of a manual
 page. The safe wrapper is `ddi::private::fd`, behind the `ddi` feature of
-the same name. Section 4 of `docs/DESIGN.md` gives the rules.
+the same name. `crates/illumos-kernel-private-virtio-sys` binds the gate's
+virtio framework (`misc/virtio`, `io/virtio/virtio.h`) under the same
+rules and feature; its safe wrapper, `ddi::private::virtio` behind the
+`ddi` feature `unstable-gate-cda5b9a49f-virtio`, turns the framework's
+initialisation protocol into types (setup, negotiated, running), hands
+queue completions to a task queue, and keeps every buffer a descriptor
+chain names alive until the device returns it. Section 4 of
+`docs/DESIGN.md` gives the rules, section 5.13 the virtio rules.
 
 `crates/ddi` is the layer a driver actually programs against. Its types
 carry the rules that the manual pages state in prose. A `Sleepable` token
