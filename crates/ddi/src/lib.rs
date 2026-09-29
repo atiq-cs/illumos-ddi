@@ -61,6 +61,8 @@ pub mod module;
 pub mod nvlist;
 pub mod pci;
 pub mod poll;
+#[cfg(feature = "unstable-gate-cda5b9a49f")]
+pub mod private;
 pub mod prop;
 pub mod regs;
 pub mod sync;
