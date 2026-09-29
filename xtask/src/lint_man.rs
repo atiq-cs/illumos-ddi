@@ -14,7 +14,8 @@
 //! driver linked with `-z defs` against that mapfile trips over, and the
 //! input for an upstream mapfile patch.
 //!
-//! The private tier (`illumos-kernel-private-sys`, [`PRIVATE_CRATES`]) has
+//! The private tier (`illumos-kernel-private-sys` and
+//! `illumos-kernel-private-virtio-sys`, [`PRIVATE_CRATES`]) has
 //! no manual pages by definition. Its items cite the gate source instead,
 //! with a first doc line of the form
 //! `` `name`. Private, `uts/common/os/fio.c:1362`. ``, and the lint checks
@@ -346,7 +347,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
 
 /// The `-sys` crates of the private tier, whose items cite gate source
 /// lines instead of manual pages (`docs/DESIGN.md` section 4).
-pub const PRIVATE_CRATES: &[&str] = &["illumos-kernel-private-sys"];
+pub const PRIVATE_CRATES: &[&str] = &["illumos-kernel-private-sys", "illumos-kernel-private-virtio-sys"];
 
 /// Splits a first doc line of the form
 /// `` /// `name`. Private, `path:line`. `` into the name, the path and the
