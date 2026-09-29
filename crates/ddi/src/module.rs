@@ -183,7 +183,8 @@ pub trait CharDevice: Sized + Send + Sync + 'static {
     /// so a driver cannot leave a poller without a way to be woken. The
     /// driver then calls [`PollHead::wakeup`](crate::PollHead::wakeup) when
     /// an event becomes ready. The glue removes events that were not
-    /// requested, except `POLLERR` and `POLLHUP`, which are always reported.
+    /// requested, except `POLLERR`, `POLLHUP` and `POLLNVAL`, which
+    /// `poll(2)` always reports.
     ///
     /// The default fails with `ENXIO`, as `nochpoll(9F)` does.
     fn chpoll<'a>(
@@ -677,8 +678,7 @@ pub mod glue {
         let events = PollEvents::from_bits(events);
         match inst.chpoll(minor, events, anyyet != 0) {
             Ok((ready, reg)) => {
-                let always = PollEvents::ERR.union(PollEvents::HUP);
-                let ready = ready.intersection(events.union(always));
+                let ready = ready.intersection(events.union(PollEvents::ALWAYS));
                 if !reventsp.is_null() {
                     unsafe { *reventsp = ready.bits() };
                 }

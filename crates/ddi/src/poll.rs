@@ -58,6 +58,11 @@ impl PollEvents {
     pub const ERR: PollEvents = PollEvents(sys::POLLERR);
     /// The device has been disconnected; reported only (`POLLHUP`).
     pub const HUP: PollEvents = PollEvents(sys::POLLHUP);
+    /// The descriptor is invalid; reported only (`POLLNVAL`).
+    pub const NVAL: PollEvents = PollEvents(sys::POLLNVAL);
+    /// The events `poll(2)` reports whether they were requested or not:
+    /// `POLLERR`, `POLLHUP` and `POLLNVAL`.
+    pub const ALWAYS: PollEvents = PollEvents(sys::POLLERR | sys::POLLHUP | sys::POLLNVAL);
     /// Edge-triggered polling through `/dev/poll` or `epoll(7)`; requested
     /// only (`POLLET`).
     pub const ET: PollEvents = PollEvents(sys::POLLET);

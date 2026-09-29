@@ -482,7 +482,7 @@ always returns the registration together with the ready events, and the
 glue decides whether the kernel receives it (nothing ready and `anyyet`
 zero, or `POLLET` requested), so a driver cannot leave a poller without a
 wakeup. The glue also masks the reported events to the requested ones plus
-`POLLERR` and `POLLHUP`. The DRM core uses this for its event queue, which
+`POLLERR`, `POLLHUP` and `POLLNVAL`, which `poll(2)` always reports. The DRM core uses this for its event queue, which
 `read(2)` drains.
 
 ### 5.3 Allocation context is a type, not a flag
