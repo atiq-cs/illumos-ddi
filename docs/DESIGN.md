@@ -436,10 +436,14 @@ are unchanged. The kernel keeps pointers into the driver's `pollhead`
 after `chpoll(9E)` returns, until `pollhead_clean(9F)`, so a head that
 moves or is freed while registered leaves dangling pointers for
 `pollwakeup(9F)` and the next `poll(2)`. `PollHead` is therefore `!Unpin`,
-its registration can only be taken from a `Pin<&PollHead>` (a
-`compile_fail` doctest checks the unpinned form), and its destructor calls
-`pollhead_clean(9F)`; pinning guarantees that the destructor runs before
-the memory is reused. `KBox::pin` allocates a pinned head; `PollHeads` is a
+its registration can only be taken from a `Pin<&PollHead>`, and its
+destructor calls `pollhead_clean(9F)`; pinning guarantees that the
+destructor runs before the memory is reused. The registration borrows the
+head for the lifetime of the `&self` that `CharDevice::chpoll` receives, so
+the head must belong to the instance (or outlive it): a head on the stack
+of `chpoll` would be dropped, its pollers cleaned, before the glue hands
+its address to the kernel. `compile_fail` doctests check both the
+unpinned head and the stack head. `KBox::pin` allocates a pinned head; `PollHeads` is a
 fixed array of heads that lives as long as the instance, for drivers whose
 wakeups (from interrupts) can race with a file's close: the head of a
 closed file is cleaned with `PollHead::clean`, never freed early. The method

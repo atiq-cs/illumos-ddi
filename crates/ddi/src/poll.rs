@@ -30,7 +30,7 @@
 //! of the instance in a [`PollHeads`] array and cleaned in `close(9E)`.
 
 use core::cell::UnsafeCell;
-use core::marker::PhantomPinned;
+use core::marker::{PhantomData, PhantomPinned};
 use core::pin::Pin;
 use core::ptr::NonNull;
 
@@ -99,7 +99,7 @@ impl PollEvents {
 /// ```compile_fail,E0277
 /// use core::pin::Pin;
 /// use ddi::poll::{PollHead, PollRegistration};
-/// fn register(head: &PollHead) -> PollRegistration {
+/// fn register(head: &PollHead) -> PollRegistration<'_> {
 ///     Pin::new(head).registration()
 /// }
 /// ```
@@ -109,7 +109,7 @@ impl PollEvents {
 /// ```no_run
 /// use core::pin::Pin;
 /// use ddi::poll::{PollHead, PollRegistration};
-/// fn register(head: Pin<&PollHead>) -> PollRegistration {
+/// fn register(head: Pin<&PollHead>) -> PollRegistration<'_> {
 ///     head.registration()
 /// }
 /// ```
@@ -141,9 +141,10 @@ impl PollHead {
 
     /// Wakes the threads polling this head for any of `events`, with
     /// `pollwakeup(9F)` once per event bit. Callable from user, kernel and
-    /// interrupt context; call it without holding a lock that `chpoll(9E)`
-    /// takes only if the driver's own locking allows, since the kernel may
-    /// call `chpoll(9E)` again from the woken thread.
+    /// interrupt context. Never call it while holding a lock that the
+    /// driver's `chpoll(9E)` takes: the poll framework holds its own locks
+    /// while calling `chpoll(9E)` and takes them in `pollwakeup(9F)`, so
+    /// the two orders would deadlock (`chpoll(9E)`).
     pub fn wakeup(self: Pin<&Self>, events: PollEvents) {
         let mut bits = events.bits() as u16;
         while bits != 0 {
@@ -156,12 +157,14 @@ impl PollHead {
     }
 
     /// Returns the registration that [`CharDevice::chpoll`](crate::CharDevice::chpoll)
-    /// hands to the glue. It holds the address of the head without a
-    /// lifetime, which is sound because a pinned head stays where it is
-    /// until its destructor has detached every poller.
-    pub fn registration(self: Pin<&Self>) -> PollRegistration {
+    /// hands to the glue. It borrows the head for `'a`, which
+    /// [`CharDevice::chpoll`](crate::CharDevice::chpoll) ties to the device
+    /// instance, so the head is alive when the glue gives its address to
+    /// the kernel; after that, pinning keeps it in place until its
+    /// destructor has detached every poller.
+    pub fn registration<'a>(self: Pin<&'a Self>) -> PollRegistration<'a> {
         // SAFETY: UnsafeCell::get never returns a null pointer.
-        PollRegistration(unsafe { NonNull::new_unchecked(self.ph.get()) })
+        PollRegistration(unsafe { NonNull::new_unchecked(self.ph.get()) }, PhantomData)
     }
 }
 
@@ -214,14 +217,14 @@ const _: () = assert!(core::mem::align_of::<PollHead>() <= 8);
 
 impl PollHeads {
     /// Allocates `len` heads with `KM_SLEEP`; all-zero memory is a valid
-    /// head with no pollers.
-    pub fn new(len: usize, _ctx: &crate::Sleepable) -> PollHeads {
-        let bytes = len.max(1).saturating_mul(core::mem::size_of::<PollHead>());
+    /// head with no pollers. `ENOMEM` if the size overflows.
+    pub fn new(len: usize, _ctx: &crate::Sleepable) -> Result<PollHeads, crate::Errno> {
+        let bytes = len.max(1).checked_mul(core::mem::size_of::<PollHead>()).ok_or(crate::Errno::ENOMEM)?;
         // SAFETY: KM_SLEEP allocations do not fail; the memory is zeroed,
         // which is the initial state of a struct pollhead.
         let raw = unsafe { sys::kmem_zalloc(bytes, sys::KM_SLEEP) } as *mut PollHead;
         match NonNull::new(raw) {
-            Some(ptr) => PollHeads { ptr, len },
+            Some(ptr) => Ok(PollHeads { ptr, len }),
             // SAFETY: kmem_zalloc(9F): "KM_SLEEP ... success guaranteed".
             None => unsafe { sys::panic(c"PollHeads::new: kmem_zalloc(KM_SLEEP) returned NULL".as_ptr()) },
         }
@@ -254,18 +257,42 @@ impl Drop for PollHeads {
             // SAFETY: in bounds; each head is dropped once, which cleans it.
             unsafe { core::ptr::drop_in_place(self.ptr.as_ptr().add(i)) };
         }
-        let bytes = self.len.max(1).saturating_mul(core::mem::size_of::<PollHead>());
+        // Cannot overflow: new checked the same product.
+        let bytes = self.len.max(1).wrapping_mul(core::mem::size_of::<PollHead>());
         // SAFETY: the allocation from new, with its size.
         unsafe { sys::kmem_free(self.ptr.as_ptr().cast(), bytes) };
     }
 }
 
-/// The address of a pinned [`PollHead`], for the `chpoll(9E)` glue. It can
-/// only be created by [`PollHead::registration`] and only read by the glue.
+/// The address of a pinned [`PollHead`] that lives at least for `'a`, for
+/// the `chpoll(9E)` glue. It can only be created by
+/// [`PollHead::registration`] and only read by the glue.
+///
+/// A head on the stack of `chpoll` cannot be registered, because it would
+/// be gone (and its pollers cleaned) before the kernel stores its address:
+///
+/// ```compile_fail,E0515
+/// use core::pin::pin;
+/// use ddi::poll::{PollHead, PollRegistration};
+/// fn register<'a>(_dev: &'a ()) -> PollRegistration<'a> {
+///     let head = pin!(PollHead::new());
+///     head.as_ref().registration()
+/// }
+/// ```
+///
+/// A head that the device owns can:
+///
+/// ```no_run
+/// use core::pin::Pin;
+/// use ddi::poll::{PollHead, PollRegistration};
+/// fn register<'a>(head: Pin<&'a PollHead>) -> PollRegistration<'a> {
+///     head.registration()
+/// }
+/// ```
 #[derive(Clone, Copy, Debug)]
-pub struct PollRegistration(NonNull<sys::pollhead>);
+pub struct PollRegistration<'a>(NonNull<sys::pollhead>, PhantomData<&'a PollHead>);
 
-impl PollRegistration {
+impl PollRegistration<'_> {
     pub(crate) fn as_raw(self) -> *mut sys::pollhead {
         self.0.as_ptr()
     }

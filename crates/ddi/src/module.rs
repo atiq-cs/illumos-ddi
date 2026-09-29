@@ -177,7 +177,8 @@ pub trait CharDevice: Sized + Send + Sync + 'static {
     /// another file of the same `poll(2)` call has already reported one.
     /// The method returns the requested events that are ready now and the
     /// registration of the minor device's pinned [`PollHead`](crate::PollHead),
-    /// always: the glue hands the head to the kernel exactly when the manual
+    /// always. The registration borrows the instance, so the head must be
+    /// part of it (or live longer), never a temporary: the glue hands the head to the kernel exactly when the manual
     /// requires it (nothing ready and `anyyet` zero, or `POLLET` requested),
     /// so a driver cannot leave a poller without a way to be woken. The
     /// driver then calls [`PollHead::wakeup`](crate::PollHead::wakeup) when
@@ -185,12 +186,12 @@ pub trait CharDevice: Sized + Send + Sync + 'static {
     /// requested, except `POLLERR` and `POLLHUP`, which are always reported.
     ///
     /// The default fails with `ENXIO`, as `nochpoll(9F)` does.
-    fn chpoll(
-        &self,
+    fn chpoll<'a>(
+        &'a self,
         _minor: Minor,
         _events: PollEvents,
         _anyyet: bool,
-    ) -> Result<(PollEvents, PollRegistration), Errno> {
+    ) -> Result<(PollEvents, PollRegistration<'a>), Errno> {
         Err(Errno::ENXIO)
     }
     /// Handles `devmap(9E)`, which validates a user mapping of the device
