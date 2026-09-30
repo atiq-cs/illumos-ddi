@@ -46,6 +46,17 @@
 //! driver may call from any thread, say before it waits) or the next
 //! interrupt handles it.
 //!
+//! A queue must be polled until [`Queue::poll`] returns `None`. On gates
+//! after `cda5b9a49f` this is also what keeps interrupts coming: since
+//! `433e6bede6` (in illumos `7e802e88a3`) the framework negotiates
+//! `VIRTIO_F_RING_EVENT_IDX` whenever the device offers it, one interrupt
+//! then stands for every chain returned since the queue was last seen
+//! empty, and the device interrupts again only after a poll has found the
+//! queue empty. So on such a kernel a failed dispatch is followed by no
+//! further interrupt for that queue until something polls it:
+//! [`VirtioDev::process`] (or a direct poll) must run before a driver
+//! waits for a completion, rather than the next interrupt.
+//!
 //! # Chains own their data
 //!
 //! [`Queue::submit`] takes the driver's request, a [`ChainData`] (a
@@ -758,6 +769,10 @@ impl<D: ChainData> Queue<D> {
     }
 
     /// The next request the device has completed.
+    ///
+    /// Call it until it returns `None`: with the ring event index (gates
+    /// since `433e6bede6`) the device interrupts again only after a poll
+    /// found the queue empty.
     pub fn poll(&self) -> Option<Completed<D>> {
         // SAFETY: a live queue; the framework locks it.
         let vic = NonNull::new(unsafe { v::virtio_queue_poll(self.viq()) })?;
