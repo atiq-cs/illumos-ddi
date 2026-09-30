@@ -866,7 +866,14 @@ Linux drivers complete requests from a work item. A driver therefore
 takes no lock at interrupt priority. One rule stays with the device: at
 `cda5b9a49f`, `virtio_queue_alloc` returns with the framework's mutex held
 if the device reports an invalid notification offset (fixed upstream by
-`f575c89ce7`). And, as for `DmaHandle`, nothing ties a `VirtioDma` to the
+`f575c89ce7`). The guest run of the virtio-gpu driver (30 September
+2026) met another bug of that gate, 18358: `virtio_map_cap` caches the
+register number of the last BAR it mapped in static variables (fixed
+upstream by `36d8c52c14`), so on a machine whose transitional `vioblk`
+attached first (BAR 4 → register 3), the modern-only virtio-gpu's
+`virtio_init` failed with "Failed to map CAP 1 @ BAR4". It fails cleanly
+(no panic), and nothing in a driver can avoid it; the test guests attach
+their disk as a legacy-only device (`disable-modern=on`). And, as for `DmaHandle`, nothing ties a `VirtioDma` to the
 attach it was allocated in: one kept past detach (in a static, say)
 frees a DMA handle of a detached node when it is finally dropped; the
 same leak-class limit as for `OwnNode` in section 5.12.
