@@ -873,7 +873,8 @@ upstream by `36d8c52c14`), so on a machine whose transitional `vioblk`
 attached first (BAR 4 → register 3), the modern-only virtio-gpu's
 `virtio_init` failed with "Failed to map CAP 1 @ BAR4". It fails cleanly
 (no panic), and nothing in a driver can avoid it; the test guests attach
-their disk as a legacy-only device (`disable-modern=on`). And, as for `DmaHandle`, nothing ties a `VirtioDma` to the
+their disk as a legacy-only device (`disable-modern=on`).
+And, as for `DmaHandle`, nothing ties a `VirtioDma` to the
 attach it was allocated in: one kept past detach (in a static, say)
 frees a DMA handle of a detached node when it is finally dropped; the
 same leak-class limit as for `OwnNode` in section 5.12.
