@@ -26,6 +26,19 @@
 //! `xtask kernel-check` checks that every symbol resolves from the `virtio`
 //! module of the running kernel.
 //!
+//! The pin also verifies at illumos `7e802e88a3` (OpenIndiana osnet 23295,
+//! 29 September 2026): `xtask kernel-check` against that kernel found the
+//! size of `virtio_direction_t` and all 48 symbols as declared, in the
+//! `virtio` module. No declaration of this crate changed between the two
+//! commits; `virtio.h` gained `virtio_queue_share_interrupt`,
+//! `virtio_queue_pending`, `virtio_queue_intr_handle` and
+//! `virtio_interrupts_type`, which are not bound, and moved the lines the
+//! citations name. What a driver can notice is behaviour: the framework
+//! now negotiates `VIRTIO_F_RING_EVENT_IDX`, so a queue must be polled
+//! until `virtio_queue_poll` returns NULL before the device
+//! interrupts for it again, and `virtio_queue_no_interrupt`
+//! moves `used_event` instead of setting `NO_INTERRUPT`.
+//!
 //! The framework's own rules, from the block comment of `virtio.h` and from
 //! `virtio_main.c`, several of them enforced with `VERIFY` or a panic:
 //!

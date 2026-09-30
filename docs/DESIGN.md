@@ -317,6 +317,23 @@ the two specfs functions that give a driver's own minor number a file
   (`433e6bede6`, `f575c89ce7`, `36d8c52c14`), so its citations are checked
   against a checkout of `cda5b9a49f` itself; against a newer gate
   `lint-man` reports them as moved, which is the point of the check.
+- Pin `cda5b9a49f` also verifies at illumos `7e802e88a3` (OpenIndiana
+  osnet 23295, 29 September 2026), so no second pin feature exists.
+  `xtask kernel-check` against that kernel, on 30 September 2026, found
+  every size, offset and symbol of both private crates as declared (and
+  of every Committed crate that could be checked), and no cited file of
+  `illumos-kernel-private-sys` changed in between. `virtio.h` gained four
+  functions, which are not bound (`virtio_queue_share_interrupt`,
+  `virtio_queue_pending`, `virtio_queue_intr_handle`,
+  `virtio_interrupts_type`), and changed behaviour in one way a driver
+  sees: since `433e6bede6` the framework negotiates
+  `VIRTIO_F_RING_EVENT_IDX` whenever the device offers it, so the device
+  interrupts for a queue again only after a poll found it empty. The
+  wrapper already hands every signalled queue to a task that polls until
+  `None` (section 5.13); a failed dispatch is recovered by
+  `VirtioDev::process`, not by a later interrupt. illumos-drm's R0 to R4
+  guest tests pass on that kernel, the virtio-gpu driver with the event
+  index negotiated.
 
 The earlier plan had separate crates for UFM, PCI, LDI and STREAMS and
 Cargo features for registers, interrupts, DMA and fault management inside
@@ -1001,6 +1018,15 @@ removed; a module calling them would not load. `ddi_ncpus_expected(9F)` was
 added to the gate in August 2026, after this kernel was built, and is kept
 with a note. A binding for the interrupt block cookie existed twice with
 different types and was merged.
+
+A second run on 30 September 2026, on a Hephaistos test guest with
+illumos `7e802e88a3` (OpenIndiana Hipster osnet 23295, `misc/gld` loaded
+for the check), gave the same counts for every crate, except that
+`ddi-sys` now has all 984 symbols (`ddi_ncpus_expected` is in that
+kernel) and `ddi-mac-sys` has 23 of 26 sizes (the guest's CTF names
+`mac_ether_media_t`, as the `cda5b9a49f` guest's did). `drv/ktest` is
+not packaged for OpenIndiana, so `ddi-ktest-sys` was not checked. No
+size, offset or symbol disagreed.
 
 ### 8.2 Manual page lint and coverage
 

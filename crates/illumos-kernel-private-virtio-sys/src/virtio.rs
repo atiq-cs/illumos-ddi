@@ -208,6 +208,10 @@ unsafe extern "C" {
     ///
     /// Returns the next chain the device has completed, or NULL. Panics if
     /// the device returns a descriptor that no chain in flight starts with.
+    /// After this pin, where the framework negotiates
+    /// `VIRTIO_F_RING_EVENT_IDX` (`433e6bede6`, in `7e802e88a3`), a call
+    /// that finds the queue empty also re-arms the queue's interrupt, so a
+    /// driver must poll until NULL.
     pub fn virtio_queue_poll(viq: *mut virtio_queue_t) -> *mut virtio_chain_t;
     /// `virtio_queue_evacuate`. Private, `uts/common/io/virtio/virtio.h:331`.
     ///
@@ -220,7 +224,11 @@ unsafe extern "C" {
     pub fn virtio_queue_flush(viq: *mut virtio_queue_t);
     /// `virtio_queue_no_interrupt`. Private, `uts/common/io/virtio/virtio.h:333`.
     ///
-    /// Sets or clears the advisory `NO_INTERRUPT` flag of the queue.
+    /// Sets or clears the advisory `NO_INTERRUPT` flag of the queue. After
+    /// this pin, with `VIRTIO_F_RING_EVENT_IDX` negotiated (`433e6bede6`,
+    /// in `7e802e88a3`), it moves the ring's `used_event` index instead;
+    /// either way, turning interrupts back on raises none for chains the
+    /// device returned in between.
     pub fn virtio_queue_no_interrupt(viq: *mut virtio_queue_t, stop_interrupts: boolean_t);
     /// `virtio_queue_nactive`. Private, `uts/common/io/virtio/virtio.h:334`.
     ///
