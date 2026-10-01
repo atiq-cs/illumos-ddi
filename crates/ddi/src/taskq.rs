@@ -116,9 +116,8 @@ impl TaskQueue {
         // SAFETY: the token proves user or kernel context. A NULL node is
         // allowed, the name is a valid C string that the kernel copies, and
         // `cflags` must be 0.
-        let raw = unsafe {
-            sys::ddi_taskq_create(core::ptr::null_mut(), name.as_ptr(), threads, sys::TASKQ_DEFAULTPRI, 0)
-        };
+        let raw =
+            unsafe { sys::ddi_taskq_create(core::ptr::null_mut(), name.as_ptr(), threads, sys::TASKQ_DEFAULTPRI, 0) };
         let raw = NonNull::new(raw).ok_or(DdiError)?;
         Ok(TaskQueue { raw, suspended: AtomicBool::new(false) })
     }
