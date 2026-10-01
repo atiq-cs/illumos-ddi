@@ -84,3 +84,15 @@ pub unsafe fn current_context() -> Context {
         Context::Sleep(unsafe { Sleepable::assume() })
     }
 }
+
+/// Whether the caller runs on an interrupt thread (`servicing_interrupt`,
+/// a private interface of `uts/common/sys/disp.h`). Any context. Unlike
+/// [`current_context`] it hands out no token: `false` does not mean that
+/// the caller may block (a `timeout(9F)` handler, `quiesce(9E)` or a thread
+/// holding a spin lock also answer `false`), only that it is not an
+/// interrupt handler, for a decision such as whether a lock of thread
+/// level may be taken.
+pub fn servicing_interrupt() -> bool {
+    // SAFETY: servicing_interrupt may be called from any context.
+    unsafe { illumos_kernel_private_sys::disp::servicing_interrupt() != 0 }
+}
