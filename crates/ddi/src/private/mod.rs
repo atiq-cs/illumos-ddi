@@ -10,3 +10,32 @@
 pub mod fd;
 #[cfg(feature = "unstable-gate-cda5b9a49f-virtio")]
 pub mod virtio;
+
+use crate::context::{Atomic, Sleepable};
+
+/// The context the caller runs in, for a framework module whose C callers
+/// do not say (illumos-drm's `misc/drm` serves `dma_fence_signal` and
+/// `drm_gem_object_put` to C drivers, which may call them from interrupt
+/// handlers, as on Linux).
+pub enum Context {
+    /// User or kernel context: blocking is allowed.
+    Sleep(Sleepable),
+    /// Interrupt context (`servicing_interrupt`): no blocking.
+    Atomic(Atomic),
+}
+
+/// Tells the caller's context with `servicing_interrupt`, a private
+/// interface (`uts/common/sys/disp.h`). A thread that holds a spin lock or
+/// has raised its priority level is not detected; the facade's contract
+/// leaves such callers out, as the DDI does for blocking calls.
+pub fn current_context() -> Context {
+    // SAFETY: servicing_interrupt may be called from any context.
+    if unsafe { illumos_kernel_private_sys::disp::servicing_interrupt() } != 0 {
+        // SAFETY: the kernel reports interrupt context.
+        Context::Atomic(unsafe { Atomic::assume() })
+    } else {
+        // SAFETY: not an interrupt thread: user or kernel context, as the
+        // facade's callers promise outside interrupt handlers.
+        Context::Sleep(unsafe { Sleepable::assume() })
+    }
+}
