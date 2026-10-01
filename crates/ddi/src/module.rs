@@ -421,6 +421,14 @@ pub trait ModuleDef: Driver {
 /// open file). The device numbers a device's `clone_open` returns must be
 /// found again by `lookup` (with [`same_device`](CharTable::same_device)
 /// true), as for [`Driver::instance_of_minor`].
+///
+/// A driver module that hands the framework's table to the kernel asserts
+/// the rest with `unsafe`: the `cb_ops: unsafe <expr>` form of
+/// [`module!`](crate::module!) requires that the table is a valid
+/// `'static` `cb_ops` whose entry points are the [`table_glue`] functions
+/// of a `CharTable` that finds the driver's devices (or functions that
+/// keep their rules), and that the framework stays loaded while the
+/// driver is.
 pub unsafe trait CharTable: 'static {
     /// The device type.
     type Device: CharDevice;
@@ -670,10 +678,15 @@ mod chario {
 /// soft state. The serving module exports them as C functions (for example
 /// `#[unsafe(no_mangle)] pub unsafe extern "C" fn mydrv_open(...)` calling
 /// [`table_glue::open`]), and the attaching drivers put those into their
-/// `cb_ops`, with the `cb_ops:` form of [`module!`](crate::module!) for a Rust
-/// driver. The behaviour is that of the functions in [`glue`]: the same
-/// clone-open rule, the same `devmap(9E)` guard and length checks, the same
-/// poll registration rule.
+/// `cb_ops`, with the `cb_ops: unsafe <expr>` form of
+/// [`module!`](crate::module!) for a Rust driver. The `unsafe` there is
+/// the driver's assertion that the table is a valid `'static` `cb_ops` made
+/// of these functions (or of functions that keep their rules) for a
+/// [`CharTable`] that finds the driver's devices, and that the serving
+/// module stays loaded while the driver is; the macro's documentation
+/// spells it out. The behaviour is that of the functions in [`glue`]: the
+/// same clone-open rule, the same `devmap(9E)` guard and length checks,
+/// the same poll registration rule.
 #[allow(clippy::missing_safety_doc)]
 pub mod table_glue {
     use super::*;
@@ -1202,23 +1215,70 @@ pub mod glue {
 /// }
 /// ```
 ///
-/// The `cb_ops:` form takes the driver's `cb_ops` from elsewhere, a
-/// `*mut cb_ops` constant expression, for a driver whose character devices
-/// a framework module serves through [`table_glue`] (illumos-drm's DRM
-/// drivers point theirs at `misc/drm`). `getinfo(9E)`, `attach(9E)`,
-/// `detach(9E)` and `quiesce(9E)` stay the driver's own; the instance type
-/// need not implement [`CharDevice`]:
+/// The `cb_ops: unsafe <expr>` form takes the driver's `cb_ops` from
+/// elsewhere, for a driver whose character devices a framework module
+/// serves through [`table_glue`] (illumos-drm's DRM drivers point theirs
+/// at `misc/drm`). `getinfo(9E)`, `attach(9E)`, `detach(9E)` and
+/// `quiesce(9E)` stay the driver's own; the instance type need not
+/// implement [`CharDevice`]. The expression is a `*mut cb_ops` constant
+/// expression, evaluated inside an `unsafe` block, and the `unsafe` before
+/// it is the invoker's assertion that the kernel may use the table:
 ///
-/// ```ignore
+/// - it points to a valid, initialised `cb_ops` (`cb_rev` is `CB_REV`, and
+///   every entry point is a function or a correctly typed stub such as the
+///   ones in [`glue`]) that stays in place and valid for as long as the
+///   module is loaded, as a `static` does;
+/// - its entry points are the [`table_glue`] functions of a [`CharTable`]
+///   that finds this driver's devices, or functions that keep the same
+///   rules (the framework module's exported wrappers around them), and
+///   that module stays loaded while the driver is.
+///
+/// The kernel calls through the table at the first `open(2)` of a minor
+/// node, so a null or dangling pointer would be dereferenced there. Safe
+/// code cannot pass one; without `unsafe` the macro does not match:
+///
+/// ```compile_fail
+/// struct MyDrm;
+/// impl ddi::Driver for MyDrm {
+///     type Instance = ();
+///     const LINKINFO: &'static core::ffi::CStr = c"my DRM driver";
+///     fn attach(_node: ddi::OwnNode, _ctx: &ddi::Sleepable) -> Result<(), ddi::DdiError> {
+///         Ok(())
+///     }
+/// }
 /// ddi::module! {
 ///     driver: MyDrm,
-///     cb_ops: drm_facade::CB_OPS.get(),
+///     cb_ops: core::ptr::null_mut(),
 /// }
+/// # fn main() {}
+/// ```
+///
+/// The framework module's table, with the assertion:
+///
+/// ```no_run
+/// struct MyDrm;
+/// impl ddi::Driver for MyDrm {
+///     type Instance = ();
+///     const LINKINFO: &'static core::ffi::CStr = c"my DRM driver";
+///     fn attach(_node: ddi::OwnNode, _ctx: &ddi::Sleepable) -> Result<(), ddi::DdiError> {
+///         Ok(())
+///     }
+/// }
+/// unsafe extern "C" {
+///     /// The `cb_ops` that `misc/drm` exports, made of `table_glue`
+///     /// entry points.
+///     static mut drm_cb_ops: ddi::sys::cb_ops;
+/// }
+/// ddi::module! {
+///     driver: MyDrm,
+///     cb_ops: unsafe &raw mut drm_cb_ops,
+/// }
+/// # fn main() {}
 /// ```
 #[macro_export]
 macro_rules! module {
-    (driver: $drv:ty, cb_ops: $cbops:expr $(,)?) => {
-        $crate::module!(@common $drv, $cbops);
+    (driver: $drv:ty, cb_ops: unsafe $cbops:expr $(,)?) => {
+        $crate::module!(@common $drv, unsafe $cbops);
     };
     (driver: $drv:ty, ops: [char] $(,)?) => {
         $crate::module!(@common $drv);
@@ -1284,9 +1344,9 @@ macro_rules! module {
             });
     };
     (@common $drv:ty) => {
-        $crate::module!(@common $drv, __DDI_CB_OPS.get());
+        $crate::module!(@common $drv, unsafe __DDI_CB_OPS.get());
     };
-    (@common $drv:ty, $cbops:expr) => {
+    (@common $drv:ty, unsafe $cbops:expr) => {
         static __DDI_STATE: $crate::module::ModuleState<$drv> = $crate::module::ModuleState::new();
 
         static __DDI_DEV_OPS: $crate::module::StaticCell<$crate::sys::dev_ops> =
@@ -1299,7 +1359,14 @@ macro_rules! module {
                 devo_attach: Some($crate::module::glue::attach::<$drv>),
                 devo_detach: Some($crate::module::glue::detach::<$drv>),
                 devo_reset: Some($crate::module::glue::nodev_reset),
-                devo_cb_ops: $cbops,
+                devo_cb_ops: {
+                    // SAFETY: the invoker's assertion, written as
+                    // `cb_ops: unsafe <expr>` (the macro's documentation),
+                    // or the module's own table.
+                    #[allow(unused_unsafe)]
+                    let cb_ops: *mut $crate::sys::cb_ops = unsafe { $cbops };
+                    cb_ops
+                },
                 devo_bus_ops: ::core::ptr::null_mut(),
                 devo_power: Some($crate::module::glue::nodev_power),
                 devo_quiesce: Some($crate::module::glue::quiesce::<$drv>),
