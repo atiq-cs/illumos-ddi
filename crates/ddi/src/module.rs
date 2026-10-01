@@ -43,6 +43,16 @@ pub trait Driver: Sized + 'static {
     /// on demand, so this only affects the first allocation.
     const INSTANCE_HINT: usize = 1;
 
+    /// Runs in `_init(9E)` before the module is installed: an error refuses
+    /// the load with that errno, and nothing of the module is set up yet.
+    /// For checks that must hold before any instance attaches, such as the
+    /// interface version of a framework module the driver depends on
+    /// (illumos-drm's drivers check `misc/drm`'s facade version here). The
+    /// default succeeds.
+    fn load(_ctx: &Sleepable) -> Result<(), Errno> {
+        Ok(())
+    }
+
     /// Handles `attach(9E)` with `DDI_ATTACH`. Creates the instance state
     /// and, usually, the minor nodes.
     ///
@@ -791,6 +801,11 @@ pub mod glue {
     /// the module.
     pub unsafe fn init<D: ModuleDef>() -> sys::c_int {
         const { align_ok::<D::Instance>() };
+        // SAFETY: _init(9E) runs in kernel context and may sleep.
+        let ctx = unsafe { Sleepable::assume() };
+        if let Err(e) = D::load(&ctx) {
+            return e.get();
+        }
         let st = D::state();
         let mut soft: *mut sys::c_void = core::ptr::null_mut();
         let r =
