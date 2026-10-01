@@ -115,6 +115,19 @@ use crate::sys;
 pub struct IntrPriority(pub(crate) u32);
 
 impl IntrPriority {
+    /// The highest priority level of the system (`PIL_MAX`, 15 on x86).
+    pub const MAX: u32 = 15;
+
+    /// A priority that another module reported as a raw number (a C
+    /// driver's `ddi_intr_get_pri(9F)` result passed to a framework
+    /// module such as illumos-drm's `misc/drm`): `None` outside 1 to
+    /// [`IntrPriority::MAX`]. Initialising a lock with any of these is
+    /// valid; whether the lock spins (above `LOCK_LEVEL`) is the caller's
+    /// concern, as for a priority this crate reports.
+    pub const fn new(pri: u32) -> Option<IntrPriority> {
+        if pri >= 1 && pri <= Self::MAX { Some(IntrPriority(pri)) } else { None }
+    }
+
     /// The raw priority value.
     pub fn get(self) -> u32 {
         self.0
