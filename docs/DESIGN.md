@@ -521,6 +521,29 @@ wakeup. The glue also masks the reported events to the requested ones plus
 `POLLERR`, `POLLHUP` and `POLLNVAL`, which `poll(2)` always reports. The DRM core uses this for its event queue, which
 `read(2)` drains.
 
+A framework module can serve the character devices of drivers that other
+modules attach. illumos-drm's `misc/drm` keeps the state of every DRM
+device (files, GEM objects, fences), and each DRM driver module only
+attaches its hardware and registers the device with it. The entry points
+then belong to the framework, but the device numbers carry the driver's
+major number and the driver's instance number, so the framework cannot
+find a device in the soft state of its own instances. It implements
+`CharTable` (an `unsafe` trait: a lookup from `dev_t` to the device, and the
+same-device rule for clone opens) and exports the functions of
+`module::table_glue`, which are the `glue` entry points generic over that
+lookup instead of `ModuleState`: the same clone-open rule, the same
+`devmap(9E)` guard and length checks, the same poll registration. The
+driver modules put them into their `cb_ops`, a Rust driver with the
+`cb_ops:` form of `module!`, which keeps `getinfo(9E)`, `attach(9E)`,
+`detach(9E)` and `quiesce(9E)` in the driver. The reason this lives in the
+glue rather than in the framework: an `IoctlArg` that carries its device
+number (section 5.12), a `DevmapHandle` and a `PollRegistration` can only
+be made by the glue, so a framework that wrote its own entry points could
+not create file descriptors or mappings safely. The lookup's contract is
+the soft state's: the device stays valid while an entry point of one of its
+numbers runs, because a driver's `detach(9E)` refuses while a file is open
+and the DDI does not detach during `open(9E)`.
+
 ### 5.3 Allocation context is a type, not a flag
 
 `kmem_alloc(9F)` says that `KM_SLEEP` may not be used from interrupt
