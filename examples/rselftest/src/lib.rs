@@ -234,6 +234,21 @@ fn test_sync(r: &mut Report, ctx: &Sleepable) {
     let start = HrTime::now();
     let (_g, res) = cv.wait_timeout(g, Duration::from_millis(20), ctx);
     r.check("condvar timeout", res.timed_out() && start.elapsed() >= Duration::from_millis(15));
+
+    // An IntrPriority is never high-level, so a lock made from one is
+    // adaptive (docs/DESIGN.md section 5.12). Nothing is initialised with
+    // the priorities, so the check cannot panic even if the bound were
+    // missing.
+    // SAFETY: ddi_intr_get_hilevel_pri(9F) may be called from any context.
+    let hilevel = unsafe { ddi::sys::ddi_intr_get_hilevel_pri() };
+    let below = hilevel.saturating_sub(1);
+    r.check(
+        "intr priority refuses high level",
+        IntrPriority::new(hilevel).is_none()
+            && IntrPriority::new(IntrPriority::MAX).is_none()
+            && IntrPriority::new(0).is_none()
+            && IntrPriority::new(below).is_some_and(|p| p.get() == below),
+    );
 }
 
 fn test_time(r: &mut Report, ctx: &Sleepable) {
