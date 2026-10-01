@@ -263,6 +263,23 @@ impl<'a> FileRef<'a> {
         (maj == own).then(|| Minor(unsafe { sys::getminor(rdev) }))
     }
 
+    /// Returns the device number if the file is a character device of any
+    /// driver, `None` for any other file. A framework module that serves
+    /// the devices of several drivers (illumos-drm's `misc/drm`) finds the
+    /// device with it; a driver uses [`FileRef::own_minor`].
+    pub fn char_dev(&self) -> Option<sys::dev_t> {
+        // SAFETY: the held file keeps its vnode; v_type and v_rdev of an
+        // open file never change.
+        let (vtype, rdev) = unsafe {
+            let vp = (*self.fp.as_ptr()).f_vnode;
+            if vp.is_null() {
+                return None;
+            }
+            ((*vp).v_type, (*vp).v_rdev)
+        };
+        (vtype == VCHR).then_some(rdev)
+    }
+
     /// Reports whether the file is open for writing.
     pub fn is_writable(&self) -> bool {
         // SAFETY: the held file; f_flag's access bits never change after
