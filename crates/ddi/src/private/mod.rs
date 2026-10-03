@@ -12,7 +12,7 @@ pub mod fd;
 pub mod virtio;
 
 use core::ffi::{CStr, c_char};
-use core::ptr::{self, NonNull};
+use core::ptr;
 
 use crate::context::{Atomic, Sleepable};
 
@@ -100,19 +100,17 @@ pub fn servicing_interrupt() -> bool {
     unsafe { illumos_kernel_private_sys::disp::servicing_interrupt() != 0 }
 }
 
-/// Whether the kernel module recorded under `filename` is loaded, without
-/// loading it (`ddi_modopen(9F)` would). For a module that must not run
-/// next to another one: illumos-drm's `misc/drm_core` refuses to load
-/// while the legacy `misc/drm` of gfx-drm is loaded.
+/// Whether the kernel module named `modname` is loaded, without loading
+/// it (`ddi_modopen(9F)` would). For a module that must not run next to
+/// another one: illumos-drm's `misc/drm_core` refuses to load while the
+/// legacy `misc/drm` of gfx-drm is loaded.
 ///
-/// `filename` is the module's name as the framework records it
-/// (`mod_filename`): the class directory and the file name without the
-/// architecture directory, such as `c"misc/drm"` for
-/// `/kernel/misc/amd64/drm` or `c"drv/vioblk"`, or the bare name of a
-/// primary module, such as `c"genunix"`. The framework renames a record to
-/// the name of its latest hold, so a module that `modload(8)` loaded by
-/// an explicit path, such as `modload /kernel/misc/amd64/drm`, may be
-/// recorded under that path instead and is then not found.
+/// `modname` is the module's name, the file name without any directory,
+/// such as `c"drm"` for `/kernel/misc/amd64/drm` or `c"genunix"`. That
+/// name is the module framework's identity of a module (one record per
+/// name, `mod_modname`), whichever path loaded it: the class directory of
+/// a dependency (`misc/drm`) and an explicit `modload /kernel/misc/amd64/drm`
+/// both find the same record. A name with a `/` matches nothing.
 ///
 /// The answer is `true` if a record of that name exists and the module is
 /// in memory (`mod_loaded`) or initialised (`mod_installed`); a record
@@ -122,18 +120,27 @@ pub fn servicing_interrupt() -> bool {
 /// good needs the other module's cooperation as well (both refusing in
 /// `_init(9E)` narrows the window to two loads racing each other).
 ///
-/// The [`Sleepable`] token is the rule of `mod_find_by_filename`
-/// (`uts/common/os/modctl.c`, a private interface): it takes `mod_lock`,
-/// an adaptive mutex, which interrupt context must not block on, and
-/// asserts that the caller does not already hold it. Outside the module
-/// framework nobody does; `_init(9E)`, `attach(9E)` and the other entry
-/// points with a token run without it (`modinstall` asserts
+/// The lookup is the walk of `mod_name_to_modid` (`uts/common/os/modctl.c`,
+/// a private interface): it holds `mod_lock` only while it walks the list
+/// of module records and compares names, calls nothing in between, and
+/// takes no hold on the record it finds. A hold (`mod_hold_by_name` and the
+/// like) would wait for a module that is busy, as a module is during its
+/// `_init(9E)`; two modules that each guarded against the other that way
+/// could deadlock while loading at the same time. This walk only waits for
+/// `mod_lock`, which the framework never holds while it waits for a busy
+/// module.
+///
+/// The [`Sleepable`] token is the rule of `mod_lock`: it is an adaptive
+/// mutex, which interrupt context must not block on, and a thread that
+/// holds it already would panic (`recursive mutex_enter`). Outside the
+/// module framework nobody holds it; `_init(9E)`, `attach(9E)` and the
+/// other entry points with a token run without it (`modinstall` asserts
 /// `MUTEX_NOT_HELD(&mod_lock)` before it calls `_init`). Without the token
 /// the call does not compile:
 ///
 /// ```compile_fail,E0061
 /// fn drm_loaded() -> bool {
-///     ddi::private::module_loaded(c"misc/drm")
+///     ddi::private::module_loaded(c"drm")
 /// }
 /// ```
 ///
@@ -141,7 +148,7 @@ pub fn servicing_interrupt() -> bool {
 ///
 /// ```compile_fail,E0308
 /// fn drm_loaded(ctx: &ddi::Atomic) -> bool {
-///     ddi::private::module_loaded(c"misc/drm", ctx)
+///     ddi::private::module_loaded(c"drm", ctx)
 /// }
 /// ```
 ///
@@ -149,27 +156,73 @@ pub fn servicing_interrupt() -> bool {
 ///
 /// ```no_run
 /// fn drm_loaded(ctx: &ddi::Sleepable) -> bool {
-///     ddi::private::module_loaded(c"misc/drm", ctx)
+///     ddi::private::module_loaded(c"drm", ctx)
 /// }
 /// ```
-pub fn module_loaded(filename: &CStr, _ctx: &Sleepable) -> bool {
+pub fn module_loaded(modname: &CStr, _ctx: &Sleepable) -> bool {
+    use illumos_kernel_private_sys::modctl::{mod_lock, modctl, modules};
+
+    let lock = &raw mut mod_lock;
+    let head: *mut modctl = &raw mut modules;
     // SAFETY: thread context that may block (the token), without mod_lock
     // (only the module framework takes it, and it calls no driver code
-    // while holding it). mod_find_by_filename only reads the string, so
-    // the cast to the C signature's `char *` writes nothing.
-    let mp = unsafe {
-        illumos_kernel_private_sys::modctl::mod_find_by_filename(ptr::null_mut(), filename.as_ptr().cast_mut())
-    };
-    let Some(mp) = NonNull::new(mp) else { return false };
-    let mp = mp.as_ptr();
-    // SAFETY: modctl records are never freed, so the pointer stays valid
-    // without a hold. The framework changes the flags under locks this
-    // thread does not hold, so they are read once each with volatile loads
-    // of single bytes, which cannot tear.
-    let (loaded, installed) = unsafe {
-        (ptr::read_volatile(&raw const (*mp).mod_loaded), ptr::read_volatile(&raw const (*mp).mod_installed))
-    };
-    in_memory(loaded, installed)
+    // while holding it). Released below; nothing in between calls out.
+    unsafe { crate::sys::mutex_enter(lock) };
+    let mut found = false;
+    let mut mp = head;
+    loop {
+        // SAFETY: mp is `modules` or a record reached from it through
+        // mod_next under mod_lock, which protects the links and the names;
+        // records are never freed. The flags change while the module is
+        // busy, some without mod_lock, so they are read once each with
+        // volatile loads of single bytes, which cannot tear.
+        unsafe {
+            if name_matches((*mp).mod_modname, modname) {
+                let loaded = ptr::read_volatile(&raw const (*mp).mod_loaded);
+                let installed = ptr::read_volatile(&raw const (*mp).mod_installed);
+                found = in_memory(loaded, installed);
+                break;
+            }
+            mp = (*mp).mod_next;
+        }
+        if mp == head || mp.is_null() {
+            break;
+        }
+    }
+    // SAFETY: entered above on this thread.
+    unsafe { crate::sys::mutex_exit(lock) };
+    found
+}
+
+/// Whether the NUL-terminated string at `name` equals `want`, the C
+/// `strcmp(name, want) == 0`; a NULL `name` matches nothing.
+///
+/// # Safety
+///
+/// `name` is NULL or points to a NUL-terminated string that stays
+/// unchanged during the call.
+unsafe fn name_matches(name: *const c_char, want: &CStr) -> bool {
+    if name.is_null() {
+        return false;
+    }
+    let mut p = name;
+    // The terminating NUL of `want` is compared too, so a longer `name`
+    // differs at that byte and a shorter one at its own NUL.
+    for &b in want.to_bytes_with_nul() {
+        // SAFETY: p is at or before the first NUL of `name`: it advances
+        // only past bytes equal to a non-NUL byte of `want`.
+        let c = unsafe { *p };
+        if c as u8 != b {
+            return false;
+        }
+        if b == 0 {
+            return true;
+        }
+        // SAFETY: c is not NUL, so the string continues after it.
+        p = unsafe { p.add(1) };
+    }
+    // `to_bytes_with_nul` ends with a NUL, which returned above.
+    true
 }
 
 /// Whether a module record's `mod_loaded` and `mod_installed` flags say the
@@ -181,8 +234,9 @@ fn in_memory(loaded: c_char, installed: c_char) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::in_memory;
+    use super::{in_memory, name_matches};
     use core::ffi::c_char;
+    use core::ptr;
 
     /// A record whose flags are both clear is an unloaded module; either
     /// flag, of any non-zero value, means loaded.
@@ -193,5 +247,25 @@ mod tests {
         assert!(in_memory(0, 1));
         assert!(in_memory(1, 1));
         assert!(in_memory(c_char::MAX, 0));
+    }
+
+    /// The name comparison is `strcmp(...) == 0`, and NULL matches nothing.
+    #[test]
+    fn name_matches_like_strcmp() {
+        let m = |name: &core::ffi::CStr, want: &core::ffi::CStr| {
+            // SAFETY: a NUL-terminated literal.
+            unsafe { name_matches(name.as_ptr(), want) }
+        };
+        assert!(m(c"drm", c"drm"));
+        assert!(m(c"", c""));
+        assert!(!m(c"drm", c"drm_core"));
+        assert!(!m(c"drm_core", c"drm"));
+        assert!(!m(c"drm", c"drn"));
+        assert!(!m(c"drm", c""));
+        assert!(!m(c"", c"drm"));
+        assert!(!m(c"drm", c"misc/drm"));
+        // SAFETY: NULL is allowed.
+        assert!(!unsafe { name_matches(ptr::null(), c"drm") });
+        assert!(!unsafe { name_matches(ptr::null(), c"") });
     }
 }

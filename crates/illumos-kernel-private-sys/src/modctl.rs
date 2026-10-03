@@ -1,15 +1,20 @@
 //! The module framework's own records, `sys/modctl.h` and
 //! `uts/common/os/modctl.c`.
 //!
-//! Every kernel module the framework has heard of has a `modctl_t` on the
-//! circular list headed by `modules`, protected by `mod_lock`. The records
-//! are persistent: unloading a module frees its `mod_mp`, never the
-//! `modctl_t` (the comment above the structure), so a pointer to one stays
-//! valid for the life of the system. Only [`mod_find_by_filename`] is
-//! bound, for a module that must know whether another one is loaded
-//! without loading it (`ddi_modopen(9F)` loads).
+//! Every kernel module the framework has heard of has one `modctl_t`, on
+//! a circular list whose head, [`modules`], is itself the record of
+//! `unix` (krtld copies the first primary module's record into it). There
+//! is one record per module name (`mod_modname`): `mod_hold_by_name_common`
+//! finds a module by that name, and `mod_filename` is only the name the
+//! latest hold used, such as `misc/drm` or the path `modload(8)` was given.
+//! The list links and the names change only under [`mod_lock`]; the
+//! records are persistent (the comment above the structure): unloading a
+//! module frees its `mod_mp`, never the `modctl_t`. A module that must know
+//! whether another one is loaded, without loading it (`ddi_modopen(9F)`
+//! loads), walks the list under the lock as `mod_name_to_modid` does
+//! (`os/modctl.c:4235`).
 
-use ddi_sys::{c_char, c_int, c_void, modlinkage, size_t};
+use ddi_sys::{c_char, c_int, c_void, kmutex_t, modlinkage, size_t};
 
 ddi_sys::opaque! {
     /// A kernel thread, `struct _kthread`; never touched here.
@@ -27,10 +32,11 @@ pub type kthread_t = _kthread;
 
 /// `modctl_t`. Private, `uts/common/sys/modctl.h:499`.
 ///
-/// The framework's record of one module. Every field changes under
-/// `mod_lock` or while the module is held busy (`mod_busy`), neither of
-/// which a reader outside the framework has, so a reader outside it reads
-/// the char flags with volatile loads and treats them as a snapshot.
+/// The framework's record of one module. The links and the names change
+/// under [`mod_lock`]; the state flags (`mod_loaded`, `mod_installed`)
+/// change while the module is held busy (`mod_busy`), some of them without
+/// `mod_lock`, so a reader that holds only `mod_lock` reads them with
+/// volatile loads and treats them as a snapshot.
 #[repr(C)]
 pub struct modctl {
     /// The next record on the `modules` list.
@@ -47,10 +53,11 @@ pub struct modctl {
     pub mod_modinfo: *mut mod_modinfo,
     /// The module's `modlinkage(9S)`.
     pub mod_linkage: *mut modlinkage,
-    /// The name the module was loaded under, such as `misc/drm` for
-    /// `/kernel/misc/amd64/drm` or `genunix` for a primary module.
+    /// The name the latest hold used, such as `misc/drm` for
+    /// `/kernel/misc/amd64/drm`, or the path given to `modload(8)`.
     pub mod_filename: *mut c_char,
-    /// The module name, the last component of `mod_filename`.
+    /// The module name, such as `drm`: the last component of the name the
+    /// record was created for, and the module's identity.
     pub mod_modname: *mut c_char,
     /// Non-zero while `mod_inprogress_thread` holds the module.
     pub mod_busy: c_char,
@@ -116,14 +123,21 @@ const _: () = assert!(core::mem::offset_of!(modctl, mod_gencount) == 128);
 const _: () = assert!(core::mem::offset_of!(modctl, mod_requisite_loading) == 136);
 
 unsafe extern "C" {
-    /// `mod_find_by_filename`. Private, `uts/common/os/modctl.c:3200`.
+    /// `mod_lock`. Private, `uts/common/sys/modctl.h:552`.
     ///
-    /// Returns the record whose `mod_filename` is `filename` (with `subdir`
-    /// NULL) or `subdir/filename`, or NULL; it never loads anything. Thread
-    /// context only: it takes `mod_lock`, an adaptive mutex, and asserts
-    /// that the caller does not hold it (`ASSERT(!MUTEX_HELD(&mod_lock))`),
-    /// which outside the framework nobody does. The record is returned
-    /// without a hold, which is safe because records are persistent; its
-    /// fields can change at any moment.
-    pub fn mod_find_by_filename(subdir: *mut c_char, filename: *mut c_char) -> *mut modctl;
+    /// The adaptive mutex that protects the links of the [`modules`] list,
+    /// the names of its records and the reference counts. Thread context
+    /// only, and only while the caller does not hold it already (the
+    /// framework's own functions assert `!MUTEX_HELD(&mod_lock)`, and a
+    /// second `mutex_enter` panics with `recursive mutex_enter`). Hold it
+    /// briefly and call nothing while holding it: the whole module
+    /// framework, including every module load, waits for it.
+    pub static mut mod_lock: kmutex_t;
+    /// `modules`. Private, `uts/common/sys/modctl.h:563`.
+    ///
+    /// The head of the circular, doubly linked list of module records, and
+    /// itself the record of `unix`. Its links and those of every record on
+    /// the list change only under [`mod_lock`]; a walk starts at
+    /// `&modules` and ends when `mod_next` leads back to it.
+    pub static mut modules: modctl;
 }

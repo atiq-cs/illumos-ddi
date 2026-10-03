@@ -617,13 +617,14 @@ fn anonfd_tests(node: &OwnNode, arg: &IoctlArg<'_>, ctx: &Sleepable) -> Result<A
     };
     // One PollBox and the two heads of the PollHeads array.
     check(dropped && ddi::poll::leaked_heads() == before + 3);
-    // ddi::private::module_loaded: genunix is a primary module, recorded
-    // by krtld under its DT_NEEDED name (add_primary in krtld/kobj.c) and
-    // never renamed; a name no module has is not found, and nothing is
-    // loaded to answer. Neither lookup can panic: both run in an ioctl,
-    // without mod_lock.
+    // ddi::private::module_loaded: genunix is a primary module (its record
+    // is made by krtld's add_primary, krtld/kobj.c), and unix is the
+    // record the list head `modules` itself holds; a name no module has is
+    // not found, and nothing is loaded to answer. None of the lookups can
+    // panic: they run in an ioctl, without mod_lock.
     check(ddi::private::module_loaded(c"genunix", ctx));
-    check(!ddi::private::module_loaded(c"misc/no-such-module-xyz", ctx));
+    check(ddi::private::module_loaded(c"unix", ctx));
+    check(!ddi::private::module_loaded(c"no_such_module_xyz", ctx));
     Ok(res)
 }
 

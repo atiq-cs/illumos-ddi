@@ -66,9 +66,10 @@ ioctl. The declarations were checked against one gate commit, and the
 crate is empty unless the feature naming it, `unstable-gate-cda5b9a49f`,
 is enabled; each item cites the gate source line instead of a manual
 page. The safe wrapper is `ddi::private::fd`, behind the `ddi` feature of
-the same name. The crate also binds `mod_find_by_filename`
-(`sys/modctl.h`), so that a module can tell whether another one is
-loaded without loading it: `ddi::private::module_loaded`. `crates/illumos-kernel-private-virtio-sys` binds the gate's
+the same name. The crate also declares the module records of
+`sys/modctl.h` (`modctl_t`, the list `modules` and its lock `mod_lock`),
+so that a module can tell whether another one is loaded without loading
+it: `ddi::private::module_loaded`. `crates/illumos-kernel-private-virtio-sys` binds the gate's
 virtio framework (`misc/virtio`, `io/virtio/virtio.h`) under the same
 rules and feature; its safe wrapper, `ddi::private::virtio` behind the
 `ddi` feature `unstable-gate-cda5b9a49f-virtio`, turns the framework's
