@@ -128,9 +128,10 @@ pub fn servicing_interrupt() -> bool {
 /// The answer is a snapshot: nothing is held, so the module may be loaded
 /// or unloaded right after the call. Two modules that each refuse in
 /// `_init(9E)` while the other is loaded exclude each other for good: each
-/// is in memory and busy before its own `_init(9E)` runs the check, and the
-/// `mutex_enter` of `mod_lock` orders those stores before the walk, so of
-/// two loading at the same time at least one sees the other.
+/// is in memory and busy before its own `_init(9E)` runs the check, and
+/// both checks hold `mod_lock`, so the check that takes it second sees the
+/// other module loading or initialised: of two loading at the same time at
+/// least one refuses.
 ///
 /// The lookup is the walk of `mod_name_to_modid` (`uts/common/os/modctl.c`,
 /// a private interface): it holds `mod_lock` only while it walks the list
