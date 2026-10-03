@@ -11,6 +11,9 @@ pub mod fd;
 #[cfg(feature = "unstable-gate-cda5b9a49f-virtio")]
 pub mod virtio;
 
+use core::ffi::{CStr, c_char};
+use core::ptr::{self, NonNull};
+
 use crate::context::{Atomic, Sleepable};
 
 /// The context the caller runs in, for a framework module whose C callers
@@ -95,4 +98,100 @@ pub unsafe fn current_context() -> Context {
 pub fn servicing_interrupt() -> bool {
     // SAFETY: servicing_interrupt may be called from any context.
     unsafe { illumos_kernel_private_sys::disp::servicing_interrupt() != 0 }
+}
+
+/// Whether the kernel module recorded under `filename` is loaded, without
+/// loading it (`ddi_modopen(9F)` would). For a module that must not run
+/// next to another one: illumos-drm's `misc/drm_core` refuses to load
+/// while the legacy `misc/drm` of gfx-drm is loaded.
+///
+/// `filename` is the module's name as the framework records it
+/// (`mod_filename`): the class directory and the file name without the
+/// architecture directory, such as `c"misc/drm"` for
+/// `/kernel/misc/amd64/drm` or `c"drv/vioblk"`, or the bare name of a
+/// primary module, such as `c"genunix"`. The framework renames a record to
+/// the name of its latest hold, so a module that `modload(8)` loaded by
+/// an explicit path, such as `modload /kernel/misc/amd64/drm`, may be
+/// recorded under that path instead and is then not found.
+///
+/// The answer is `true` if a record of that name exists and the module is
+/// in memory (`mod_loaded`) or initialised (`mod_installed`); a record
+/// alone is not enough, since records stay after an unload. It is a
+/// snapshot: nothing is held, so the module may be loaded or unloaded
+/// right after the call. A caller that must exclude another module for
+/// good needs the other module's cooperation as well (both refusing in
+/// `_init(9E)` narrows the window to two loads racing each other).
+///
+/// The [`Sleepable`] token is the rule of `mod_find_by_filename`
+/// (`uts/common/os/modctl.c`, a private interface): it takes `mod_lock`,
+/// an adaptive mutex, which interrupt context must not block on, and
+/// asserts that the caller does not already hold it. Outside the module
+/// framework nobody does; `_init(9E)`, `attach(9E)` and the other entry
+/// points with a token run without it (`modinstall` asserts
+/// `MUTEX_NOT_HELD(&mod_lock)` before it calls `_init`). Without the token
+/// the call does not compile:
+///
+/// ```compile_fail,E0061
+/// fn drm_loaded() -> bool {
+///     ddi::private::module_loaded(c"misc/drm")
+/// }
+/// ```
+///
+/// nor with the token of interrupt context:
+///
+/// ```compile_fail,E0308
+/// fn drm_loaded(ctx: &ddi::Atomic) -> bool {
+///     ddi::private::module_loaded(c"misc/drm", ctx)
+/// }
+/// ```
+///
+/// With the token of a thread that may block, it does:
+///
+/// ```no_run
+/// fn drm_loaded(ctx: &ddi::Sleepable) -> bool {
+///     ddi::private::module_loaded(c"misc/drm", ctx)
+/// }
+/// ```
+pub fn module_loaded(filename: &CStr, _ctx: &Sleepable) -> bool {
+    // SAFETY: thread context that may block (the token), without mod_lock
+    // (only the module framework takes it, and it calls no driver code
+    // while holding it). mod_find_by_filename only reads the string, so
+    // the cast to the C signature's `char *` writes nothing.
+    let mp = unsafe {
+        illumos_kernel_private_sys::modctl::mod_find_by_filename(ptr::null_mut(), filename.as_ptr().cast_mut())
+    };
+    let Some(mp) = NonNull::new(mp) else { return false };
+    let mp = mp.as_ptr();
+    // SAFETY: modctl records are never freed, so the pointer stays valid
+    // without a hold. The framework changes the flags under locks this
+    // thread does not hold, so they are read once each with volatile loads
+    // of single bytes, which cannot tear.
+    let (loaded, installed) = unsafe {
+        (ptr::read_volatile(&raw const (*mp).mod_loaded), ptr::read_volatile(&raw const (*mp).mod_installed))
+    };
+    in_memory(loaded, installed)
+}
+
+/// Whether a module record's `mod_loaded` and `mod_installed` flags say the
+/// module is loaded: in memory, being initialised, initialised, or being
+/// finalised.
+fn in_memory(loaded: c_char, installed: c_char) -> bool {
+    loaded != 0 || installed != 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::in_memory;
+    use core::ffi::c_char;
+
+    /// A record whose flags are both clear is an unloaded module; either
+    /// flag, of any non-zero value, means loaded.
+    #[test]
+    fn in_memory_from_flags() {
+        assert!(!in_memory(0, 0));
+        assert!(in_memory(1, 0));
+        assert!(in_memory(0, 1));
+        assert!(in_memory(1, 1));
+        assert!(in_memory(c_char::MAX, 0));
+    }
 }
