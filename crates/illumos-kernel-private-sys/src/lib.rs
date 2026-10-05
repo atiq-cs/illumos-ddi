@@ -22,6 +22,12 @@
 //! at `0fb1d5d8d3`, which has no change to any cited file since
 //! `cda5b9a49f` (`git log cda5b9a49f..0fb1d5d8d3 -- <files>` is empty).
 //!
+//! The pin also verifies at illumos `7e802e88a3` (OpenIndiana osnet 23295,
+//! 29 September 2026): no cited file changed up to that commit, so
+//! `xtask lint-man --gate` passes against it, and `xtask kernel-check`
+//! against that kernel found both sizes, all 21 offsets and all 13 symbols
+//! as declared, `makespecvp` and `specfind` in `specfs`.
+//!
 //! `xtask kernel-check` covers the crate like every other `-sys` crate: the
 //! layout assertions against the running kernel's CTF data, and every
 //! symbol against the kernel's symbol table and the module list in
