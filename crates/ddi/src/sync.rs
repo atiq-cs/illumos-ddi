@@ -113,11 +113,10 @@ impl<T> Mutex<T> {
     /// `DDI_INTR_PRI` and passed to `mutex_init(9F)`, as the manual
     /// requires for every mutex that an interrupt handler uses.
     ///
-    /// For a normal interrupt the result is an adaptive mutex like the one
-    /// [`Mutex::new`] creates. For a high-level interrupt, whose priority is
-    /// at least the one `ddi_intr_get_hilevel_pri(9F)` reports, the kernel
-    /// creates a spin mutex that raises the processor priority to `pri` for
-    /// as long as it is held. Such a mutex should be held only briefly.
+    /// The result is an adaptive mutex like the one [`Mutex::new`] creates:
+    /// an [`IntrPriority`] is never high-level (at or above the priority
+    /// `ddi_intr_get_hilevel_pri(9F)` reports), the only priority for which
+    /// the kernel creates a spin mutex.
     pub fn with_priority(value: T, pri: IntrPriority) -> Mutex<T> {
         Self::init(value, pri.cookie())
     }
@@ -519,9 +518,9 @@ impl<T> RwLock<T> {
     /// passed to `rw_init(9F)`, as the manual requires for a lock used by an
     /// interrupt handler.
     ///
-    /// `pri` must not be a high-level priority. A reader-writer lock blocks
-    /// when it is contended, and a high-level interrupt handler must never
-    /// block.
+    /// A reader-writer lock blocks when it is contended, and a high-level
+    /// interrupt handler must never block; an [`IntrPriority`] is never
+    /// high-level, so no such handler can share the lock.
     pub fn with_priority(value: T, pri: IntrPriority) -> RwLock<T> {
         Self::init(value, pri.cookie())
     }

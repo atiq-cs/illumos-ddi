@@ -46,9 +46,10 @@ pub const RSELFTEST_IOC_RESULTS: IoctlCmd = IoctlCmd::ior::<Results>(b'S', 1);
 /// `_IOR('S', 2, LdiResults)`.
 pub const RSELFTEST_IOC_LDI: IoctlCmd = IoctlCmd::ior::<LdiResults>(b'S', 2);
 
-/// Tests the file descriptors of the private tier and returns an
-/// [`AnonFdResults`]. Encoded as `_IOWR('S', 3, AnonFdResults)`. Fails with
-/// `ENOTSUP` unless the driver was built with the `private-gate` feature.
+/// Tests the file descriptors and the module lookup of the private tier
+/// and returns an [`AnonFdResults`]. Encoded as
+/// `_IOWR('S', 3, AnonFdResults)`. Fails with `ENOTSUP` unless the driver
+/// was built with the `private-gate` feature.
 pub const RSELFTEST_IOC_ANONFD: IoctlCmd = IoctlCmd::iowr::<AnonFdResults>(b'S', 3);
 
 /// The argument and results of [`RSELFTEST_IOC_ANONFD`].
@@ -234,6 +235,21 @@ fn test_sync(r: &mut Report, ctx: &Sleepable) {
     let start = HrTime::now();
     let (_g, res) = cv.wait_timeout(g, Duration::from_millis(20), ctx);
     r.check("condvar timeout", res.timed_out() && start.elapsed() >= Duration::from_millis(15));
+
+    // An IntrPriority is never high-level, so a lock made from one is
+    // adaptive (docs/DESIGN.md section 5.12). Nothing is initialised with
+    // the priorities, so the check cannot panic even if the bound were
+    // missing.
+    // SAFETY: ddi_intr_get_hilevel_pri(9F) may be called from any context.
+    let hilevel = unsafe { ddi::sys::ddi_intr_get_hilevel_pri() };
+    let below = hilevel.saturating_sub(1);
+    r.check(
+        "intr priority refuses high level",
+        IntrPriority::new(hilevel).is_none()
+            && IntrPriority::new(IntrPriority::MAX).is_none()
+            && IntrPriority::new(0).is_none()
+            && IntrPriority::new(below).is_some_and(|p| p.get() == below),
+    );
 }
 
 fn test_time(r: &mut Report, ctx: &Sleepable) {
@@ -510,7 +526,7 @@ fn ldi_tests(node: &OwnNode, cred: &Cred<'_>, ctx: &Sleepable) -> LdiResults {
 }
 
 /// The checks of `ddi::private::fd`, from the ioctl path, where file
-/// descriptors can be made. The guard of `docs/DESIGN.md` section 5.12
+/// descriptors can be made, and of `ddi::private::module_loaded`. The guard of `docs/DESIGN.md` section 5.12
 /// (the panic of 29 September 2026): an argument that does not come from
 /// the glue cannot make a descriptor. None of the checks can panic even if
 /// the guard were missing: the forged open would create a descriptor
@@ -601,6 +617,14 @@ fn anonfd_tests(node: &OwnNode, arg: &IoctlArg<'_>, ctx: &Sleepable) -> Result<A
     };
     // One PollBox and the two heads of the PollHeads array.
     check(dropped && ddi::poll::leaked_heads() == before + 3);
+    // ddi::private::module_loaded: genunix is a primary module (its record
+    // is made by krtld's add_primary, krtld/kobj.c), and unix is the
+    // record the list head `modules` itself holds; a name no module has is
+    // not found, and nothing is loaded to answer. None of the lookups can
+    // panic: they run in an ioctl, without mod_lock.
+    check(ddi::private::module_loaded(c"genunix", ctx));
+    check(ddi::private::module_loaded(c"unix", ctx));
+    check(!ddi::private::module_loaded(c"no_such_module_xyz", ctx));
     Ok(res)
 }
 

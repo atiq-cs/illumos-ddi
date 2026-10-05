@@ -44,6 +44,15 @@
 //! `file::releasef`). `disp::servicing_interrupt` lets the safe layer
 //! refuse work that must not happen in interrupt context. The safe wrapper is `ddi::private::fd`, behind the
 //! `ddi` crate feature of the same name.
+//!
+//! `modctl` (`sys/modctl.h`) declares the module records, `modctl_t`, their
+//! list `modules` and its lock `mod_lock`, so that a module can tell
+//! whether another module is loaded without loading it, which no DDI
+//! interface does (`ddi_modopen(9F)` loads); illumos-drm's `misc/drm_core`
+//! refuses to load next to the legacy `misc/drm` with it. The safe wrapper
+//! is `ddi::private::module_loaded`. The three were added on 3 October 2026
+//! (one size, 25 offsets, two symbols in `genunix`) and have not yet been
+//! through `xtask kernel-check`; the counts above predate them.
 #![no_std]
 #![allow(non_camel_case_types, non_upper_case_globals, non_snake_case)]
 #![deny(improper_ctypes, improper_ctypes_definitions)]
@@ -53,6 +62,8 @@
 pub mod disp;
 #[cfg(feature = "unstable-gate-cda5b9a49f")]
 pub mod file;
+#[cfg(feature = "unstable-gate-cda5b9a49f")]
+pub mod modctl;
 #[cfg(feature = "unstable-gate-cda5b9a49f")]
 pub mod specfs;
 #[cfg(feature = "unstable-gate-cda5b9a49f")]

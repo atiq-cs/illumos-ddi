@@ -111,10 +111,43 @@ use crate::sys;
 /// `ddi_intr_get_softint_pri(9F)` report it. A lock that an interrupt
 /// handler takes must be initialised with the handler's priority, which is
 /// what [`IntrPriority::cookie`] provides.
+///
+/// A priority of this type is never high-level, at or above the one
+/// `ddi_intr_get_hilevel_pri(9F)` returns: [`Interrupts::alloc`], the
+/// virtio framework and [`IntrPriority::new`] refuse such priorities, and
+/// soft interrupt priorities lie below them. A lock initialised with one
+/// is therefore adaptive, which
+/// [`Mutex::with_priority`](crate::sync::Mutex::with_priority) and
+/// [`RwLock::with_priority`](crate::sync::RwLock::with_priority) rely on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct IntrPriority(pub(crate) u32);
 
 impl IntrPriority {
+    /// The highest priority level of the system (`PIL_MAX`, 15 on x86).
+    pub const MAX: u32 = 15;
+
+    /// A priority that another module reported as a raw number (a C
+    /// driver's `ddi_intr_get_pri(9F)` result passed to a framework
+    /// module such as illumos-drm's `misc/drm`): `None` for 0 and for a
+    /// high-level priority, at or above the one
+    /// `ddi_intr_get_hilevel_pri(9F)` returns (10 on x86), as every other
+    /// source of an `IntrPriority` refuses it. A lock initialised with the
+    /// result is adaptive; a high-level handler, which may take only spin
+    /// locks, cannot share a lock made from this type.
+    pub fn new(pri: u32) -> Option<IntrPriority> {
+        // SAFETY: ddi_intr_get_hilevel_pri(9F) may be called from user,
+        // kernel and interrupt context.
+        let hilevel = unsafe { sys::ddi_intr_get_hilevel_pri() };
+        if Self::admissible(pri, hilevel) { Some(IntrPriority(pri)) } else { None }
+    }
+
+    /// Whether `pri` is a priority this type may hold when the high-level
+    /// threshold is `hilevel`: between 1 and [`IntrPriority::MAX`], and
+    /// below `hilevel`.
+    const fn admissible(pri: u32, hilevel: u32) -> bool {
+        pri >= 1 && pri <= Self::MAX && pri < hilevel
+    }
+
     /// The raw priority value.
     pub fn get(self) -> u32 {
         self.0
@@ -156,8 +189,9 @@ pub enum IntrError {
     /// The interrupts are high-level, at or above the priority that
     /// `ddi_intr_get_hilevel_pri(9F)` returns. A high-level handler may not
     /// take ordinary locks, so [`Interrupts::alloc`] refuses them. The value
-    /// is the priority the interrupts have.
-    HighLevel(IntrPriority),
+    /// is the raw priority the interrupts have; it is no [`IntrPriority`],
+    /// which is never high-level.
+    HighLevel(u32),
     /// A code this crate does not know.
     Other(i32),
 }
@@ -189,7 +223,7 @@ impl fmt::Display for IntrError {
             IntrError::Already => f.write_str("DDI_EALREADY"),
             IntrError::NotFound => f.write_str("DDI_INTR_NOTFOUND"),
             IntrError::Failure => f.write_str("DDI_FAILURE"),
-            IntrError::HighLevel(p) => write!(f, "high-level interrupt at priority {}", p.get()),
+            IntrError::HighLevel(p) => write!(f, "high-level interrupt at priority {p}"),
             IntrError::Other(c) => write!(f, "DDI interrupt code {c}"),
         }
     }
@@ -614,10 +648,10 @@ impl<T: InterruptHandler> Interrupts<T> {
             IntrError::check(unsafe { sys::ddi_intr_get_pri(handles.get(i), &mut p) })?;
             pri = pri.max(p);
         }
-        let priority = IntrPriority(pri);
         if pri >= unsafe { sys::ddi_intr_get_hilevel_pri() } {
-            return Err(IntrError::HighLevel(priority).into());
+            return Err(IntrError::HighLevel(pri).into());
         }
+        let priority = IntrPriority(pri);
 
         let n = handles.allocated;
         let state = KBox::new(init(priority, n)?, ctx);
@@ -860,5 +894,47 @@ impl<T: SoftInterruptHandler> Drop for SoftInterrupt<T> {
 impl<T: SoftInterruptHandler> fmt::Debug for SoftInterrupt<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SoftInterrupt").field("priority", &self.priority).finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The kernel's answer on x86 (`LOCK_LEVEL`), for the host build of
+    /// [`IntrPriority::new`].
+    #[unsafe(no_mangle)]
+    extern "C" fn ddi_intr_get_hilevel_pri() -> sys::uint_t {
+        10
+    }
+
+    #[test]
+    fn high_level_is_no_priority() {
+        let hilevel = 10;
+        assert!(!IntrPriority::admissible(0, hilevel));
+        assert!(IntrPriority::admissible(1, hilevel));
+        assert!(IntrPriority::admissible(hilevel - 1, hilevel));
+        assert!(!IntrPriority::admissible(hilevel, hilevel));
+        assert!(!IntrPriority::admissible(15, hilevel));
+        assert!(!IntrPriority::admissible(16, hilevel));
+        // A threshold above PIL_MAX does not admit more than PIL_MAX.
+        assert!(IntrPriority::admissible(15, 16));
+        assert!(!IntrPriority::admissible(16, 17));
+    }
+
+    #[test]
+    fn new_asks_the_kernel() {
+        assert_eq!(IntrPriority::new(0), None);
+        assert_eq!(IntrPriority::new(1).map(IntrPriority::get), Some(1));
+        assert_eq!(IntrPriority::new(9).map(IntrPriority::get), Some(9));
+        assert_eq!(IntrPriority::new(10), None);
+        assert_eq!(IntrPriority::new(15), None);
+        assert_eq!(IntrPriority::new(16), None);
+    }
+
+    #[test]
+    fn high_level_error_carries_the_raw_priority() {
+        assert_eq!(IntrError::HighLevel(12), IntrError::HighLevel(12));
+        assert_eq!(DdiError::from(IntrError::HighLevel(12)), DdiError);
     }
 }

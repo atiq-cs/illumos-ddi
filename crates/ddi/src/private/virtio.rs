@@ -143,8 +143,9 @@ pub enum VirtioError {
     Interrupts,
     /// The interrupts are high-level (at or above
     /// `ddi_intr_get_hilevel_pri(9F)`), where the handler may not dispatch
-    /// a task queue.
-    HighLevel(IntrPriority),
+    /// a task queue. The value is the raw priority; it is no
+    /// [`IntrPriority`], which is never high-level.
+    HighLevel(u32),
     /// Memory was short (a `KM_NOSLEEP` allocation, or DMA resources).
     NoMemory,
     /// The chain has no room for another descriptor (the queue's
@@ -1355,13 +1356,14 @@ impl<S: VirtioHandler> VirtioNegotiated<S> {
         if dev.nslots > 0 || S::CONFIG_CHANGE {
             // SAFETY: interrupts were added (the condition above).
             let cookie = unsafe { v::virtio_intr_pri(raw.as_ptr()) };
-            let pri = IntrPriority(cookie as usize as u32);
+            let raw_pri = cookie as usize as u32;
             // SAFETY: may be called from any context.
-            if pri.0 >= unsafe { sys::ddi_intr_get_hilevel_pri() } {
+            if raw_pri >= unsafe { sys::ddi_intr_get_hilevel_pri() } {
                 fail(raw);
                 forget_dev(dev);
-                return Err(VirtioError::HighLevel(pri).into());
+                return Err(VirtioError::HighLevel(raw_pri).into());
             }
+            let pri = IntrPriority(raw_pri);
             dev.priority = Some(pri);
         }
         let state = match init(InitView { dev: &dev }, dev.priority) {
