@@ -7,6 +7,7 @@
 use core::alloc::Layout;
 use core::mem::{align_of, size_of};
 use core::ops::{Deref, DerefMut};
+use core::pin::Pin;
 use core::ptr::{self, NonNull};
 
 use crate::context::Sleepable;
@@ -36,6 +37,15 @@ impl<T> KBox<T> {
             // kmem_alloc(9F): "KM_SLEEP … success guaranteed".
             Err(_) => unsafe { sys::panic(c"KBox::new: kmem_alloc(KM_SLEEP) returned NULL".as_ptr()) },
         }
+    }
+
+    /// Allocates with `KM_SLEEP` and pins the value, for types that the
+    /// kernel keeps pointers into, such as a [`PollHead`](crate::PollHead).
+    /// A `KBox` never moves its value, so pinning it is sound.
+    pub fn pin(value: T, ctx: &Sleepable) -> Pin<KBox<T>> {
+        // SAFETY: the value lives in its own allocation, which the box never
+        // moves or reuses before dropping the value in place.
+        unsafe { Pin::new_unchecked(KBox::new(value, ctx)) }
     }
 
     /// Allocates with `KM_NOSLEEP`. This is allowed from any context and

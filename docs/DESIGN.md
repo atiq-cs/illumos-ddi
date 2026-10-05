@@ -385,7 +385,7 @@ impl ddi::Driver for RNull {
 }
 
 impl ddi::CharDevice for RNullInstance {
-    // open, clone_open, close, read, write, ioctl, devmap; each has a sensible default
+    // open, clone_open, close, read, write, ioctl, chpoll, devmap; each has a sensible default
 }
 ```
 
@@ -429,6 +429,30 @@ reference taken in `devmap` needs another way back. The default fails
 with `ENXIO`, and `[char]` keeps the `nodev` stubs, so existing drivers
 are unchanged. The DRM core in illumos-drm uses this for GEM object
 mappings.
+
+Both character forms install the glue as `chpoll(9E)`; the default method
+fails with `ENXIO`, as `nochpoll(9F)` does, so drivers that do not poll
+are unchanged. The kernel keeps pointers into the driver's `pollhead`
+after `chpoll(9E)` returns, until `pollhead_clean(9F)`, so a head that
+moves or is freed while registered leaves dangling pointers for
+`pollwakeup(9F)` and the next `poll(2)`. `PollHead` is therefore `!Unpin`,
+its registration can only be taken from a `Pin<&PollHead>`, and its
+destructor calls `pollhead_clean(9F)`; pinning guarantees that the
+destructor runs before the memory is reused. The registration borrows the
+head for the lifetime of the `&self` that `CharDevice::chpoll` receives, so
+the head must belong to the instance (or outlive it): a head on the stack
+of `chpoll` would be dropped, its pollers cleaned, before the glue hands
+its address to the kernel. `compile_fail` doctests check both the
+unpinned head and the stack head. `KBox::pin` allocates a pinned head; `PollHeads` is a
+fixed array of heads that lives as long as the instance, for drivers whose
+wakeups (from interrupts) can race with a file's close: the head of a
+closed file is cleaned with `PollHead::clean`, never freed early. The method
+always returns the registration together with the ready events, and the
+glue decides whether the kernel receives it (nothing ready and `anyyet`
+zero, or `POLLET` requested), so a driver cannot leave a poller without a
+wakeup. The glue also masks the reported events to the requested ones plus
+`POLLERR` and `POLLHUP`. The DRM core uses this for its event queue, which
+`read(2)` drains.
 
 ### 5.3 Allocation context is a type, not a flag
 
