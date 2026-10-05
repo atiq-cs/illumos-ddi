@@ -265,7 +265,8 @@ checked against.
 | `ddi-ktest-sys` | `ktest.h` | `ktest_*(9F)` | `drv/ktest` | none | Volatile |
 | `ddi-blkdev-sys` | `blkdev.h` | none; the header and its comments are all there is | `drv/blkdev` | none | Planned. Committed by convention but undocumented, so the first job is to write `blkdev(9E)` upstream |
 | `ddi-cmlb-sys` | `cmlb.h` | none | `misc/cmlb` | none | Planned, private by omission |
-| `illumos-kernel-private-sys` | `virtio.h` (`io/virtio/`), `vnode.h`/`vfs.h`, `taskq.h` (raw), `zone.h`, items from `esunddi.h` | none | varies | none | Planned. Private, pinned to a gate commit, usable only with `--features unstable-gate-<hash>` |
+| `illumos-kernel-private-sys` | Since 29 September 2026: `file.h`/`fio.c` (`file_t`, `falloc`, `unfalloc`, `setf`, `getf`, `releasef`, `f_setfd_or`), `vnode.h` (the public prefix of `vnode_t`, `fop_open`, `fop_close`, `vn_copypath`, `vn_rele`), `snode.h` (`makespecvp`, `specfind`), `disp.h` (`servicing_interrupt`), `modctl.h` (`modctl_t`, `mod_lock`, `modules`; since 3 October 2026). Planned: `taskq.h` (raw), `zone.h`, items from `esunddi.h` | none; items cite the gate source line | `fs/specfs` | none | Private, pinned to gate `cda5b9a49f`, empty unless built with `--features unstable-gate-cda5b9a49f` |
+| `illumos-kernel-private-virtio-sys` | Since 29 September 2026: the virtio framework, `io/virtio/virtio.h` (every function it declares, the four opaque types, `virtio_direction_t`) and two feature bits of `virtio_spec.h` | none; items cite the gate source line | `misc/virtio` | none | Private, pinned to gate `cda5b9a49f`, empty unless built with `--features unstable-gate-cda5b9a49f` |
 
 The private tier has its first committed consumer. On 27 September 2026
 the owner decided to build a Rust DRM core and a Rust virtio-gpu driver on
@@ -282,6 +283,57 @@ virtio-gpu driver (R4), `gfx_private` for the console framebuffer
 hand-over, and `hat_*` for write-combining page pools, which only a later
 TTM-like layer needs. So `illumos-kernel-private-sys` moves ahead of the
 other planned crates.
+
+The crate exists since 29 September 2026 with what R2 needed: the file
+descriptor functions of `uts/common/os/fio.c`, a few vnode operations and
+the two specfs functions that give a driver's own minor number a file
+(illumos-drm `docs/anon-fd.md` records that design). Its rules:
+
+- The crate is empty unless the feature naming the gate commit is enabled
+  (`unstable-gate-cda5b9a49f`), so a consumer states which kernel it was
+  built for. Moving to another gate commit means re-reading every cited
+  line, running `xtask kernel-check` against that kernel, and renaming the
+  feature.
+- The first doc line of every item cites the gate file and line that
+  define it, `` `name`. Private, `uts/common/os/fio.c:1362`. ``, instead of
+  a manual page. `xtask lint-man --gate` checks each citation against the
+  checkout: the file must exist and the cited line must name the item.
+  The manual page checks skip the crate (`PRIVATE_CRATES` in
+  `xtask/src/lint_man.rs`).
+- `xtask kernel-check` covers it like every other `-sys` crate: the
+  layout assertions (`file_t` in full, the public prefix of `vnode_t`
+  field by field, `caller_context_t`) and every symbol, which must
+  resolve from `genunix`, `unix` or `fs/specfs`.
+- Safe wrappers live in the `ddi` crate under `ddi::private`, behind the
+  `ddi` feature of the same name. A Committed crate never declares a
+  private symbol.
+- A private interface family with a kernel module of its own gets a
+  private crate of its own, by the boundary rule above: the virtio
+  framework is `illumos-kernel-private-virtio-sys` (module `misc/virtio`),
+  so that only drivers of virtio devices are linked with
+  `-N misc/virtio`. Its safe wrapper is `ddi::private::virtio`, behind the
+  `ddi` feature `unstable-gate-cda5b9a49f-virtio`, which implies
+  `unstable-gate-cda5b9a49f`. The framework changed after `cda5b9a49f`
+  (`433e6bede6`, `f575c89ce7`, `36d8c52c14`), so its citations are checked
+  against a checkout of `cda5b9a49f` itself; against a newer gate
+  `lint-man` reports them as moved, which is the point of the check.
+- Pin `cda5b9a49f` also verifies at illumos `7e802e88a3` (OpenIndiana
+  osnet 23295, 29 September 2026), so no second pin feature exists.
+  `xtask kernel-check` against that kernel, on 30 September 2026, found
+  every size, offset and symbol of both private crates as declared (and
+  of every Committed crate that could be checked), and no cited file of
+  `illumos-kernel-private-sys` changed in between. `virtio.h` gained four
+  functions, which are not bound (`virtio_queue_share_interrupt`,
+  `virtio_queue_pending`, `virtio_queue_intr_handle`,
+  `virtio_interrupts_type`), and changed behaviour in one way a driver
+  sees: since `433e6bede6` the framework negotiates
+  `VIRTIO_F_RING_EVENT_IDX` whenever the device offers it, so the device
+  interrupts for a queue again only after a poll found it empty. The
+  wrapper already hands every signalled queue to a task that polls until
+  `None` (section 5.13); a failed dispatch is recovered by
+  `VirtioDev::process`, not by a later interrupt. illumos-drm's R0 to R4
+  guest tests pass on that kernel, the virtio-gpu driver with the event
+  index negotiated.
 
 The earlier plan had separate crates for UFM, PCI, LDI and STREAMS and
 Cargo features for registers, interrupts, DMA and fault management inside
@@ -385,7 +437,7 @@ impl ddi::Driver for RNull {
 }
 
 impl ddi::CharDevice for RNullInstance {
-    // open, clone_open, close, read, write, ioctl, devmap; each has a sensible default
+    // open, clone_open, close, read, write, ioctl, chpoll, devmap; each has a sensible default
 }
 ```
 
@@ -413,8 +465,15 @@ in illumos-drm uses this for its per-file authentication and master state.
 
 A driver whose memory user processes map with `mmap(2)` declares
 `ops: [char, devmap]` and implements `devmap`. That form installs the
-glue as `devmap(9E)`, `ddi_devmap_segmap(9F)` as `segmap(9E)`, and sets
-`D_DEVMAP`, so every `mmap(2)` goes through `devmap_setup(9F)`. The method
+glue as `devmap(9E)`, glue that runs `CharDevice::segmap_check` and then
+`ddi_devmap_segmap(9F)` as `segmap(9E)`, and sets `D_DEVMAP`, so every
+`mmap(2)` goes through `devmap_setup(9F)`. `segmap_check` sees the
+request's offset, length, protections and flags (a `MapRequest`), which
+`devmap(9E)` does not, and is the place to refuse a mapping: when a
+`devmap_map(9E)` callback refuses, `devmap_setup` frees the handles but
+leaves the new segment in the address space until the process exits,
+which keeps the device mapped and its file open (found by illumos-drm's
+R2 run on 29 September 2026). The method
 receives the minor number, the mapping handle as a `DevmapHandle` that
 lives only for the call, the user offset, the remaining length and the
 caller's data model; it describes the memory with `devmap_umem_setup(9F)`
@@ -429,6 +488,65 @@ reference taken in `devmap` needs another way back. The default fails
 with `ENXIO`, and `[char]` keeps the `nodev` stubs, so existing drivers
 are unchanged. The DRM core in illumos-drm uses this for GEM object
 mappings.
+
+Both character forms install the glue as `chpoll(9E)`; the default method
+fails with `ENXIO`, as `nochpoll(9F)` does, so drivers that do not poll
+are unchanged. The kernel keeps pointers into the driver's `pollhead`
+after `chpoll(9E)` returns, until `pollhead_clean(9F)`, so a head that
+moves or is freed while registered leaves dangling pointers for
+`pollwakeup(9F)` and the next `poll(2)`. `PollHead` is therefore `!Unpin`,
+its registration can only be taken from a `Pin<&PollHead>`, and its
+destructor calls `pollhead_clean(9F)`; pinning guarantees that the
+destructor runs before the memory is reused. The registration borrows the
+head for the lifetime of the `&self` that `CharDevice::chpoll` receives, so
+the head must belong to the instance (or outlive it): a head on the stack
+of `chpoll` would be dropped, its pollers cleaned, before the glue hands
+its address to the kernel. `compile_fail` doctests check both the
+unpinned head and the stack head. A head that a file or an object owns,
+whose borrow is shorter than the instance's, is registered with the
+`unsafe` `PollHead::registration_unchecked`, whose caller keeps the head
+alive until the polled file's `close(9E)`. `PollBox` allocates a pinned
+head of its own; `PollHeads` is a
+fixed array of heads that lives as long as the instance, for drivers whose
+wakeups (from interrupts) can race with a file's close: the head of a
+closed file is cleaned with `PollHead::clean`, never freed early.
+`pollhead_clean(9F)` is for user and kernel context only, so a bare
+`PollHead` is `!Send` and cannot reach a timeout or an interrupt handler;
+`PollBox` and `PollHeads` are `Send` and guard their drop (section 5.12).
+The method
+always returns the registration together with the ready events, and the
+glue decides whether the kernel receives it (nothing ready and `anyyet`
+zero, or `POLLET` requested), so a driver cannot leave a poller without a
+wakeup. The glue also masks the reported events to the requested ones plus
+`POLLERR`, `POLLHUP` and `POLLNVAL`, which `poll(2)` always reports. The DRM core uses this for its event queue, which
+`read(2)` drains.
+
+A framework module can serve the character devices of drivers that other
+modules attach. illumos-drm's `misc/drm` keeps the state of every DRM
+device (files, GEM objects, fences), and each DRM driver module only
+attaches its hardware and registers the device with it. The entry points
+then belong to the framework, but the device numbers carry the driver's
+major number and the driver's instance number, so the framework cannot
+find a device in the soft state of its own instances. It implements
+`CharTable` (an `unsafe` trait: a lookup from `dev_t` to the device, and the
+same-device rule for clone opens) and exports the functions of
+`module::table_glue`, which are the `glue` entry points generic over that
+lookup instead of `ModuleState`: the same clone-open rule, the same
+`devmap(9E)` guard and length checks, the same poll registration. The
+driver modules put them into their `cb_ops`, a Rust driver with the
+`cb_ops: unsafe <expr>` form of `module!`, which keeps `getinfo(9E)`,
+`attach(9E)`, `detach(9E)` and `quiesce(9E)` in the driver. The kernel
+calls through that table at the first `open(2)`, so the macro takes the
+pointer only after `unsafe`, the driver's assertion that it is a valid,
+`'static` `cb_ops` of such entry points whose module stays loaded
+(section 5.12). The reason this lives in the
+glue rather than in the framework: an `IoctlArg` that carries its device
+number (section 5.12), a `DevmapHandle` and a `PollRegistration` can only
+be made by the glue, so a framework that wrote its own entry points could
+not create file descriptors or mappings safely. The lookup's contract is
+the soft state's: the device stays valid while an entry point of one of its
+numbers runs, because a driver's `detach(9E)` refuses while a file is open
+and the DDI does not detach during `open(9E)`.
 
 ### 5.3 Allocation context is a type, not a flag
 
@@ -583,6 +701,11 @@ impl IoctlArg<'_> {
     pub fn model(&self) -> DataModel;                                     // ddi_model_convert_from
 }
 ```
+
+The `IoctlArg` the glue passes also records the device number the ioctl
+was issued on. Only the glue can set it; `IoctlArg::new` makes an
+argument without one. `ddi::private::fd` needs it to give a new file
+descriptor the path of the caller's own file (section 5.12).
 
 `IoctlCmd` is a newtype around the command number. Drivers define their
 commands with `IoctlCmd::io`, `IoctlCmd::ior::<T>`, `IoctlCmd::iow::<T>`
@@ -751,6 +874,58 @@ Panics prevented:
 | Date | Symptom | Root cause | Type rule | Guard | Tests | Evidence |
 | --- | --- | --- | --- | --- | --- | --- |
 | 2026-09-28 | `BAD TRAP: type=e (#pf Page fault)`, NULL pointer dereference at `pc=0` in `ddi_dma_addr_bind_handle`, at the first bind (illumos `cda5b9a49f`) | A pseudo driver allocated its DMA handles against `ddi_root_node(9F)`, not its own node. Rootnex accepts the root as its own requester, and the bind then calls the root node's `devi_bus_dma_bindfunc`, which is never filled because the root has no parent. | `DmaHandle::new` and `try_new` take `&OwnNode`, which only the attach glue creates and which is neither `Copy` nor `Clone`; a foreign node needs `unsafe` `OwnNode::from_raw`. `Interrupts::alloc`, `RegMap::map`, `RegBlock::map` and `PciConfig::setup`, which dereference the root node's missing parent, follow the same rule. | Before `ddi_dma_alloc_handle`, `DmaError::NotOwnNode` (`ENXIO`) for a node without a parent or bound to another driver than the one attached; the other constructors refuse the same nodes. | `compile_fail` doctests on `OwnNode` (a `DevInfo` for DMA, E0308; copy, E0507; clone, E0277; `from_raw` without `unsafe`, E0133); `rselftest` checks "dma root node refused by guard", "dma other driver's node refused by guard", "dma own pseudo node is BadAttr" | Workspace note `notes/illumos-drm-dma-panic-20260928.md`; illumos-drm pull request 3 |
+| 2026-09-29 | `BAD TRAP: type=e (#pf Page fault)`, NULL pointer dereference at `addr=0x10` in `segdev_create+0xe4`, on the first `mmap(2)` of a dma-buf descriptor (illumos `cda5b9a49f`) | `ddi::private::fd::NewFd::open` made the descriptor's vnode with `makespecvp`, which gives it no path (`v_path` is `vn_vpath_empty`). `segdev_create` looks the mapped device's vnode up with `specfind`, which only returns vnodes whose path is visible in the caller's zone, and dereferences the NULL it got (`VTOCVP(sdp->vp)`). The same happens for any devmap driver when a descriptor is passed into another zone and mapped there. | `IoctlArg` records the device number of the ioctl, and only the glue can set it (`IoctlArg::from_entry` is crate-private); `NewFd::open` finds the caller's own file with `specfind` for that number and copies its path to the new vnode (`vn_copypath`). | `NewFd::open` refuses (`EINVAL`) an argument made with `IoctlArg::new` and a caller whose file has no visible vnode; with the private tier, the `devmap(9E)` glue refuses (`ENXIO`) a mapping of a device `specfind` cannot find, before the framework dereferences it. | `compile_fail` doctest on `IoctlArg` (`from_entry` outside the crate, E0624, with a compiling twin for `new`); `rselftest` built with `private-gate`, ioctl `RSELFTEST_IOC_ANONFD`: "a forged argument is refused" and the descriptor it makes is the driver's own minor, close-on-exec, read-only; illumos-drm's R2 test maps dma-bufs | Crash dump analysed with `mdb` on the test guest: the mapped vnode had `v_path` = `vn_vpath_empty`; illumos-drm pull request for R2 (WI-454), whose body links the dump and the logs |
+| 2026-09-29 (review, no panic yet) | A head freed in interrupt context: dropping a poll head calls `pollhead_clean(9F)`, which is for user and kernel context only, and a pinned boxed head could be moved into a timeout or a soft interrupt handler and dropped there. | A bare `PollHead` is `!Send`, so it is dropped on the thread that owns it; heads that cross threads live in a `PollBox` or a `PollHeads` array, which `PollBox::release` (with the `Sleepable` token) or the owner's thread context frees. | An implicit drop of a `PollBox` or a `PollHeads` in interrupt context leaks the heads with a warning instead of cleaning them there (detected with the private tier's `servicing_interrupt`; without it the drop cleans unconditionally), counted by `ddi::poll::leaked_heads`. | `compile_fail` doctest on `ddi::poll` (a `Pin<KBox<PollHead>>` in a soft interrupt handler's state, E0277, with a compiling twin for `PollBox`); `rselftest` (`private-gate`): a `PollBox` released with the token is not leaked, a `PollBox` and a two-head `PollHeads` dropped in a soft interrupt are | Review of illumos-drm R2 (WI-454) |
+| 2026-10-01 (review, no panic yet) | A block where blocking is forbidden: `ddi::private::current_context` was safe and returned a `Sleepable` on every thread that is not an interrupt thread, so a framework could sleep (`KM_SLEEP`, `cv_wait`) in a `timeout(9F)` callout, in `quiesce(9E)`, in `chpoll(9E)`, at a raised priority level or with a spin mutex held, contexts this crate otherwise gives no `Sleepable` (a `Timeout` callback gets an `Atomic`). | `servicing_interrupt` tells interrupt threads only; callout threads and the other contexts are ordinary threads to it. | `current_context` is an `unsafe fn`; its `# Safety` section names the contexts the caller excludes, so the C callers' promise is written where the framework calls it. | None possible: no interface tells those contexts apart; the `Atomic` branch stays | `compile_fail` doctest on `current_context` (a call outside `unsafe`, E0133, with a compiling twin inside an `unsafe fn`) | Review of branch `r5a-char-table` (finding B3a) |
+| 2026-10-01 (review, no panic yet) | A high-level priority in a lock: `IntrPriority::new` accepted 1 to 15, so a framework could build an `IntrPriority` at or above `ddi_intr_get_hilevel_pri(9F)` from a C driver's raw priority (and `IntrError::HighLevel` and `VirtioError::HighLevel` carried one). `Mutex::with_priority` then makes a spin mutex, and `RwLock::with_priority` a lock a high-level handler would block on; both assume the priority is not high-level. | Every other source of an `IntrPriority` (`Interrupts::alloc`, the virtio framework, soft interrupt priorities) refuses or never produces high-level priorities; `new` and the two error values were the exceptions. | An `IntrPriority` is never high-level: `new` returns `None` for 0 and for any priority at or above `ddi_intr_get_hilevel_pri(9F)`, and the two `HighLevel` errors carry the raw `u32`. | `new` asks the kernel for the threshold on every call (`IntrPriority::admissible`) | Host unit tests of the bound (0, 1, threshold - 1, threshold, 15, 16) and of `new` against a stubbed `ddi_intr_get_hilevel_pri`; `rselftest` check "intr priority refuses high level" (the kernel's threshold, 15 and 0 are refused, the threshold - 1 is accepted) | Review of branch `r5a-char-table` (finding B3b) |
+| 2026-10-01 (review, no panic yet) | A bad `cb_ops` pointer: `module! { driver: X, cb_ops: <expr> }` accepted any `*mut cb_ops` in safe code, `core::ptr::null_mut()` included, and the kernel calls through the table at the first `open(2)` of a minor node. | Only the framework module knows whether a table is a valid `cb_ops` of `table_glue` entry points; the macro passed the expression to `devo_cb_ops` unchecked. | The form is `cb_ops: unsafe <expr>`: without the keyword no rule of `module!` matches (nor does its internal `@common` arm), and the keyword is the invoker's assertion, documented on the macro, `CharTable` and `table_glue`, that the pointer is a valid `'static` `cb_ops` of `table_glue` entry points (or functions with their rules) whose module stays loaded. | None possible: a pointer's validity cannot be checked; the `ops:` forms build their own table as before | `compile_fail` doctest on `module!` (`cb_ops: core::ptr::null_mut()`; no rule matches, an error without a code; the twin passes an extern `cb_ops` after `unsafe` and compiles) | Review of branch `r5a-char-table` (finding B3c) |
+| 2026-10-03 (new interface, no panic) | A lookup of another module's state from the wrong context: `ddi::private::module_loaded` walks the module list under `mod_lock`, an adaptive mutex, so from interrupt context it would block where blocking is forbidden, and a caller that already held `mod_lock` would panic with `recursive mutex_enter` (`os/mutex.c`; a DEBUG kernel's framework functions assert `!MUTEX_HELD(&mod_lock)` first). | No DDI interface tells whether a module is loaded without loading it (`ddi_modopen(9F)` loads), and illumos-drm's `misc/drm_core` must refuse to load next to the legacy `misc/drm`; the private `modules` list and `mod_lock` (`sys/modctl.h`) have no manual page to state either rule. A lookup by `mod_filename` (`mod_find_by_filename`) was rejected: the file name is whatever path the latest hold used, so it misses a module loaded with `modload /kernel/misc/amd64/drm`; the walk compares `mod_modname`, the framework's identity of a module, as `mod_name_to_modid` does. | `module_loaded` takes `&Sleepable`; no `Atomic` context gets one. `mod_lock` is the module framework's own lock: no `ddi` interface takes it, and the framework calls no entry point with it held (`modinstall` asserts `MUTEX_NOT_HELD(&mod_lock)` before `_init(9E)`), so a caller with a token cannot hold it. | None needed beyond the token: the wrapper holds `mod_lock` only for the walk and calls nothing while holding it, takes no hold on the record (a hold would wait for a busy module, and two modules guarding against each other while loading could deadlock), and records are never freed; the flags are read with volatile loads and the answer is documented as a snapshot. A module counts as loaded when it is initialised or in memory and busy, not when it is only in memory: a dependency whose `_init(9E)` failed stays that way (`mod_install_requisites` does not unload it, `modunload` cannot), and counting it kept the other core out until it was loaded again (illumos-drm G7 guest test, 2026-10-03) | `compile_fail` doctests on `module_loaded` (no token, E0061; an `&Atomic`, E0308; with a compiling twin that passes `&Sleepable`); host unit tests of the name comparison (`name_matches`, NULL-safe `strcmp`) and of the flag decision (`in_memory`: initialised, or in memory and busy); `rselftest` (`private-gate`), ioctl `RSELFTEST_IOC_ANONFD`: `genunix` and `unix` (the list head) are loaded and `no_such_module_xyz` is not | Gate source of illumos `cda5b9a49f`: `uts/common/os/modctl.c:4235` (`mod_name_to_modid`), `:4086` (`mod_hold_by_name_common`) and `:3693`, `uts/common/sys/modctl.h:499`, `:552` and `:563`; requested for illumos-drm's `misc/drm_core` |
+
+### 5.13 The virtio framework
+
+`ddi::private::virtio` wraps the gate's virtio framework
+(`uts/common/io/virtio`) for drivers of virtio devices; the first is the
+virtio-gpu driver of illumos-drm (milestone R4). The framework has an
+initialisation protocol and `VERIFY`s behind it, and each of them is a
+type here, decided against the source of `cda5b9a49f`, before any panic
+was seen:
+
+| Framework rule (`cda5b9a49f`) | What happens on misuse | Type rule | Guard or test |
+| --- | --- | --- | --- |
+| `virtio_init` maps registers, and the framework later allocates DMA handles and interrupts, against the node it is given | the root node or another driver's node reaches `pci_config_setup(9F)`, `ddi_regs_map_setup(9F)` and `ddi_intr_alloc(9F)` | `VirtioSetup::init` takes `&OwnNode` | the `OwnNode` guard (`VirtioError::NotOwnNode`); `compile_fail,E0308` doctest for a `DevInfo`, compiling twin |
+| queues only before `virtio_init_complete` | `NULL` with a warning | `alloc_queue` exists only on `VirtioNegotiated`, the phase between negotiation and completion | `compile_fail,E0599` doctest on `Virtio`, compiling twin on `VirtioNegotiated` |
+| `virtio_register_cfgchange_handler` before interrupts are added, once | `VERIFY` panic | registered by `VirtioNegotiated::complete` when `VirtioHandler::CONFIG_CHANGE` is set, before `virtio_init_complete`; no method for it | none needed |
+| `virtio_init_complete` once | `VERIFY` panic | `complete` consumes the phase | none needed |
+| `virtio_intr_pri` only once interrupts were added (a queue with a handler or a configuration handler) | `VERIFY` panic | the priority is computed once in `complete`, only when queues or the handler exist, and handed to the state's constructor | high-level priorities refused (`VirtioError::HighLevel`) |
+| a chain is submitted with at least one descriptor, once, and not freed while in flight | `avl_add` panic (duplicate head), use after free | chains are never a driver value: `Queue::submit` builds, submits and hands the chain to the queue, `Queue::poll` frees it | `VirtioError::EmptyChain` |
+| buffers named by a chain stay allocated while the device uses them | device DMA into freed memory | the chain can only name `VirtioDma` reached through the request (`for<'a> FnOnce(&'a D::Target, &mut Chain<'a>)`), and the queue owns the request until `poll`; `ChainData` is an `unsafe` trait for the pointer types that keep their target alive | `compile_fail,E0597` doctest (a buffer outside the request), compiling twin |
+| `virtio_queue_evacuate` only after `virtio_shutdown`; `virtio_fini` only with no chain in flight | `CE_PANIC`; `VERIFY` panic | `Drop for Virtio` disables interrupts, waits for the task queue, shuts down, evacuates every queue (dropping the requests with their types), drops the state, then calls `virtio_fini` | a drop in interrupt context leaks with a warning (`servicing_interrupt`) |
+| no chain in flight when initialisation fails (`virtio_fini` after a failed `complete`) | `VERIFY` panic | queues are reachable only through the running `Virtio`: neither `VirtioNegotiated` nor the `InitView` that the state's constructor gets hands out a `Queue` | `compile_fail,E0599` doctest on `InitView`, compiling twin on `Virtio` (found by the R4 review, before any run) |
+| a queue index is allocated once | the framework's duplicate-index error path runs `virtio_queue_free` on the new queue, which disables the index and zeroes its ring addresses, the live queue's; `virtio_init_complete` then enables that queue at bus address 0 (device DMA to physical page 0) | none (indexes are plain numbers) | `alloc_queue` refuses a repeated index (`VirtioError::Queue`) before calling the framework; host test (found by the R4 review, before any run) |
+| `virtio_dma_va`, `virtio_dma_cookie_pa` in bounds | `VERIFY` panic | `VirtioDma` gives no references; `write`, `read`, `zero` and `Chain::dma` check ranges, `cookies` iterates to the count | `VirtioError::Range`; host test of the range and cookie-splitting logic |
+| kmem flags `KM_SLEEP` or `KM_NOSLEEP` only | panic | the flag comes from `Option<&Sleepable>` | none needed |
+| `virtio_chain_append` direction | panic | `Direction` enum | none needed |
+| device configuration reads inside the mapped region | page fault | offsets checked against `VirtioConfig::SIZE`, an `unsafe` trait the driver implements for its device type, and aligned | `VirtioError::Range`; host test |
+
+Queue interrupts are hardware interrupts; the wrapper's handler only
+records the queue and dispatches the device's task queue, which calls the
+driver's `VirtioHandler::queue_work` with the `Sleepable` token, as
+Linux drivers complete requests from a work item. A driver therefore
+takes no lock at interrupt priority. One rule stays with the device: at
+`cda5b9a49f`, `virtio_queue_alloc` returns with the framework's mutex held
+if the device reports an invalid notification offset (fixed upstream by
+`f575c89ce7`). The guest run of the virtio-gpu driver (30 September
+2026) met another bug of that gate, 18358: `virtio_map_cap` caches the
+register number of the last BAR it mapped in static variables (fixed
+upstream by `36d8c52c14`), so on a machine whose transitional `vioblk`
+attached first (BAR 4 → register 3), the modern-only virtio-gpu's
+`virtio_init` failed with "Failed to map CAP 1 @ BAR4". It fails cleanly
+(no panic), and nothing in a driver can avoid it; the test guests attach
+their disk as a legacy-only device (`disable-modern=on`).
+And, as for `DmaHandle`, nothing ties a `VirtioDma` to the
+attach it was allocated in: one kept past detach (in a static, say)
+frees a DMA handle of a detached node when it is finally dropped; the
+same leak-class limit as for `OwnNode` in section 5.12.
 
 ## 6. Build and link model
 
@@ -811,7 +986,9 @@ illumos-ddi/
   crates/ddi-pcmcia-sys/     PC Card services (genunix)
   crates/ddi-gld-sys/        GLDv2 (misc/gld)
   crates/ddi-ktest-sys/      kernel test framework (drv/ktest)
-  crates/ddi/                core safe layer, including the module! macro
+  crates/illumos-kernel-private-sys/  private interfaces pinned to one gate commit (feature-gated)
+  crates/illumos-kernel-private-virtio-sys/  the virtio framework (misc/virtio), private, same gate commit
+  crates/ddi/                core safe layer, including the module! macro; ddi::private behind the same feature
   examples/rnull/            pseudo char driver: read gives EOF, write discards, three ioctls
   examples/rselftest/        pseudo driver that runs a self-test of the safe layer in the kernel
   xtask/                     build, link, deps, lint-man, kernel-check
@@ -855,6 +1032,8 @@ The run on `oibldofgate` (illumos `cda5b9a49f`, OpenIndiana Hipster
 | `ddi-pcmcia-sys` | 68 of 84 | 175 of 201 | 83 of 83 | nested and anonymous structures without a CTF name |
 | `ddi-gld-sys` | 7 of 7 | 41 of 41 | 14 of 14 | `misc/gld` loaded for the check |
 | `ddi-ktest-sys` | not checked | not checked | 16 of 16 | `drv/ktest` is not installed on the image; its symbols were read from the packaged module |
+| `illumos-kernel-private-sys` | 2 of 2 | 21 of 21 | 13 of 13 | checked on 29 September 2026 on a disposable guest with the same kernel; `makespecvp` and `specfind` resolve from `specfs`, the rest from `genunix`. `modctl_t` (one size, 25 offsets), `mod_lock` and `modules`, added on 3 October 2026, are not checked yet |
+| `illumos-kernel-private-virtio-sys` | 1 of 1 | none | 48 of 48 | checked on 30 September 2026 on `oibldofgate` (illumos `cda5b9a49f`, the `virtio` module loaded by `vioblk` and `vioif`); every symbol resolves from `virtio` |
 
 No size, no offset and no symbol disagreed with the kernel. Every count
 below the total is a type that CTF cannot name; those types are covered by
@@ -870,6 +1049,15 @@ removed; a module calling them would not load. `ddi_ncpus_expected(9F)` was
 added to the gate in August 2026, after this kernel was built, and is kept
 with a note. A binding for the interrupt block cookie existed twice with
 different types and was merged.
+
+A second run on 30 September 2026, on a Hephaistos test guest with
+illumos `7e802e88a3` (OpenIndiana Hipster osnet 23295, `misc/gld` loaded
+for the check), gave the same counts for every crate, except that
+`ddi-sys` now has all 984 symbols (`ddi_ncpus_expected` is in that
+kernel) and `ddi-mac-sys` has 23 of 26 sizes (the guest's CTF names
+`mac_ether_media_t`, as the `cda5b9a49f` guest's did). `drv/ktest` is
+not packaged for OpenIndiana, so `ddi-ktest-sys` was not checked. No
+size, offset or symbol disagreed.
 
 ### 8.2 Manual page lint and coverage
 
@@ -918,10 +1106,26 @@ outside the kernel.
 `rnull` is loaded on `oibldofgate` (root, global zone) with `add_drv` and
 exercised with `dd`, a small ioctl test program and `rem_drv`.
 
+Built with its `private-gate` feature, `rselftest` also answers
+`RSELFTEST_IOC_ANONFD`, eleven checks of the private tier from the ioctl
+path: an `IoctlArg` that does not come from the glue cannot make a
+descriptor (the guard of section 5.12), a real one makes a close-on-exec,
+read-only descriptor of the driver's own minor that `FileRef` recognises,
+another device's descriptor is not recognised, a closed one is `EBADF`,
+a `PollBox` released with the token is cleaned, heads dropped in a
+soft interrupt are leaked rather than cleaned there, and
+`module_loaded` finds `genunix` and `unix` but not a name no module
+has. On 29 September 2026 all 57 checks (42 at attach, 7 LDI, 8 private;
+the three `module_loaded` checks came later and have not run in a kernel
+yet)
+passed on a disposable guest with illumos `cda5b9a49f`.
+`rselftest_test` reports "not built" when the feature is off.
+
 `rselftest` is a pseudo driver that tests the safe layer from inside the
-kernel. When it attaches it runs 42 checks over properties from its `.conf`
+kernel. When it attaches it runs 43 checks over properties from its `.conf`
 file and published by itself, mutexes, reader-writer locks with upgrade and
-downgrade, semaphores, condition variable timeouts, ticks, `delay`, busy
+downgrade, semaphores, condition variable timeouts, the high-level bound
+of `IntrPriority::new` (section 5.12), ticks, `delay`, busy
 waiting, `lbolt`, one-shot timeouts and their cancellation, task queues
 with blocking and non-blocking dispatch, name-value lists including
 packing in both encodings, the own-node rule of section 5.12 for DMA

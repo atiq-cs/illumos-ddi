@@ -7,6 +7,8 @@ name = "ddi"
 version = "0.0.1"
 dependencies = [
  "ddi-sys",
+ "illumos-kernel-private-sys",
+ "illumos-kernel-private-virtio-sys",
  "zerocopy",
 ]
 
@@ -65,6 +67,20 @@ version = "0.0.1"
 
 [[package]]
 name = "ddi-usba-sys"
+version = "0.0.1"
+dependencies = [
+ "ddi-sys",
+]
+
+[[package]]
+name = "illumos-kernel-private-sys"
+version = "0.0.1"
+dependencies = [
+ "ddi-sys",
+]
+
+[[package]]
+name = "illumos-kernel-private-virtio-sys"
 version = "0.0.1"
 dependencies = [
  "ddi-sys",

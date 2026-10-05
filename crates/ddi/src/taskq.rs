@@ -105,6 +105,23 @@ impl TaskQueue {
         Ok(TaskQueue { raw, suspended: AtomicBool::new(false) })
     }
 
+    /// Creates a task queue of a kernel module that has no device node of
+    /// its own (a framework module such as illumos-drm's `misc/drm`):
+    /// `ddi_taskq_create(9F)` with a NULL `dip`, which the manual allows
+    /// for such modules. The queue's name is `name` as given (the kernel
+    /// does not prefix a driver name), so make it unique, for example by
+    /// starting it with the module name.
+    pub fn without_node(name: &CStr, threads: NonZeroU32, _ctx: &Sleepable) -> Result<TaskQueue, DdiError> {
+        let threads = i32::try_from(threads.get()).unwrap_or(i32::MAX);
+        // SAFETY: the token proves user or kernel context. A NULL node is
+        // allowed, the name is a valid C string that the kernel copies, and
+        // `cflags` must be 0.
+        let raw =
+            unsafe { sys::ddi_taskq_create(core::ptr::null_mut(), name.as_ptr(), threads, sys::TASKQ_DEFAULTPRI, 0) };
+        let raw = NonNull::new(raw).ok_or(DdiError)?;
+        Ok(TaskQueue { raw, suspended: AtomicBool::new(false) })
+    }
+
     fn as_raw(&self) -> *mut sys::ddi_taskq_t {
         self.raw.as_ptr()
     }

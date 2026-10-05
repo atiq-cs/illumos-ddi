@@ -22,6 +22,7 @@ use crate::cred::Cred;
 use crate::device::{DevInfo, Instance, Minor, OpenFlags, OpenType, OwnNode};
 use crate::error::{DdiError, Errno};
 use crate::ioctl::{DataModel, IoctlArg, IoctlCmd};
+use crate::poll::{self, PollEvents, PollRegistration};
 use crate::sys;
 use crate::uio::Uio;
 
@@ -41,6 +42,16 @@ pub trait Driver: Sized + 'static {
     /// A hint for the initial size of the soft-state table. The table grows
     /// on demand, so this only affects the first allocation.
     const INSTANCE_HINT: usize = 1;
+
+    /// Runs in `_init(9E)` before the module is installed: an error refuses
+    /// the load with that errno, and nothing of the module is set up yet.
+    /// For checks that must hold before any instance attaches, such as the
+    /// interface version of a framework module the driver depends on
+    /// (illumos-drm's drivers check `misc/drm`'s facade version here). The
+    /// default succeeds.
+    fn load(_ctx: &Sleepable) -> Result<(), Errno> {
+        Ok(())
+    }
 
     /// Handles `attach(9E)` with `DDI_ATTACH`. Creates the instance state
     /// and, usually, the minor nodes.
@@ -91,8 +102,8 @@ pub trait Driver: Sized + 'static {
 
 /// The character device entry points, implemented on the instance type.
 ///
-/// Every method has a default. `open` and `close` succeed, `read` and
-/// `write` fail with `ENXIO`, and `ioctl` fails with `ENOTTY`.
+/// Every method has a default. `open` and `close` succeed, `read`,
+/// `write` and `chpoll` fail with `ENXIO`, and `ioctl` fails with `ENOTTY`.
 pub trait CharDevice: Sized + Send + Sync + 'static {
     /// Handles `open(9E)`.
     fn open(
@@ -170,12 +181,37 @@ pub trait CharDevice: Sized + Send + Sync + 'static {
     ) -> Result<i32, Errno> {
         Err(Errno::ENOTTY)
     }
+    /// Handles `chpoll(9E)`, which `poll(2)` and `/dev/poll` call.
+    ///
+    /// `events` are the events the caller asks about, `anyyet` says whether
+    /// another file of the same `poll(2)` call has already reported one.
+    /// The method returns the requested events that are ready now and the
+    /// registration of the minor device's pinned [`PollHead`](crate::PollHead),
+    /// always. The registration borrows the instance, so the head must be
+    /// part of it (or live longer), never a temporary: the glue hands the head to the kernel exactly when the manual
+    /// requires it (nothing ready and `anyyet` zero, or `POLLET` requested),
+    /// so a driver cannot leave a poller without a way to be woken. The
+    /// driver then calls [`PollHead::wakeup`](crate::PollHead::wakeup) when
+    /// an event becomes ready. The glue removes events that were not
+    /// requested, except `POLLERR`, `POLLHUP` and `POLLNVAL`, which
+    /// `poll(2)` always reports.
+    ///
+    /// The default fails with `ENXIO`, as `nochpoll(9F)` does.
+    fn chpoll<'a>(
+        &'a self,
+        _minor: Minor,
+        _events: PollEvents,
+        _anyyet: bool,
+    ) -> Result<(PollEvents, PollRegistration<'a>), Errno> {
+        Err(Errno::ENXIO)
+    }
     /// Handles `devmap(9E)`, which validates a user mapping of the device
     /// and describes the memory behind it.
     ///
     /// The glue only calls this for a module declared with
-    /// `ops: [char, devmap]`; that form installs `ddi_devmap_segmap(9F)` as
-    /// the `segmap(9E)` entry point and sets `D_DEVMAP`, so `mmap(2)` on the
+    /// `ops: [char, devmap]`; that form installs a `segmap(9E)` entry point
+    /// that runs [`CharDevice::segmap_check`] and then
+    /// `ddi_devmap_segmap(9F)`, and sets `D_DEVMAP`, so `mmap(2)` on the
     /// device runs `devmap_setup(9F)`, which calls this method once for each
     /// piece of the requested range. `off` is the user offset at which the
     /// piece begins and `len` the length that is still to be mapped. The
@@ -206,6 +242,51 @@ pub trait CharDevice: Sized + Send + Sync + 'static {
         _ctx: &Sleepable,
     ) -> Result<usize, Errno> {
         Err(Errno::ENXIO)
+    }
+    /// Checks an `mmap(2)` of the minor device before the devmap framework
+    /// creates the mapping, from the `segmap(9E)` entry point that
+    /// `ops: [char, devmap]` installs (it then calls
+    /// `ddi_devmap_segmap(9F)`). `req` holds the offset, length,
+    /// protections and flags of the request (whether it is shared), which
+    /// [`CharDevice::devmap`] does not see.
+    ///
+    /// Refuse here what must be refused: a `devmap_map(9E)` callback that
+    /// fails leaves the new segment in the caller's address space until it
+    /// exits (`devmap_setup` in `vm/seg_dev.c` frees the handles but does
+    /// not unmap), which keeps the file mapped, and so open, until then.
+    /// The default allows everything.
+    fn segmap_check(&self, _minor: Minor, _req: &MapRequest, _ctx: &Sleepable) -> Result<(), Errno> {
+        Ok(())
+    }
+}
+
+/// An `mmap(2)` request as `segmap(9E)` receives it; see
+/// [`CharDevice::segmap_check`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MapRequest {
+    /// The offset into the device.
+    pub off: u64,
+    /// The length in bytes, as the caller gave it.
+    pub len: usize,
+    /// The requested protections (`PROT_*`).
+    pub prot: u32,
+    /// The protections the file's mode allows.
+    pub maxprot: u32,
+    /// The `mmap(2)` flags (`MAP_SHARED`, `MAP_PRIVATE`, `MAP_FIXED`, ...).
+    pub flags: u32,
+}
+
+impl MapRequest {
+    /// `MAP_TYPE`, the mask of the sharing type.
+    const MAP_TYPE: u32 = 0xf;
+    /// `MAP_SHARED`.
+    const MAP_SHARED: u32 = 1;
+
+    /// Reports whether the mapping is shared (`MAP_SHARED`); the devmap
+    /// framework maps device memory itself, so a private (copy-on-write)
+    /// mapping of it is rarely meaningful.
+    pub fn is_shared(&self) -> bool {
+        self.flags & Self::MAP_TYPE == Self::MAP_SHARED
     }
 }
 
@@ -318,6 +399,402 @@ pub trait ModuleDef: Driver {
     fn linkage() -> *mut sys::modlinkage;
 }
 
+/// The devices of other modules that this module serves: the lookup behind
+/// [`table_glue`].
+///
+/// A framework module keeps the state of devices that driver modules
+/// attach, as illumos-drm's `misc/drm` does for every DRM device: the
+/// drivers register their devices with the framework in `attach(9E)` and
+/// point their `cb_ops` at the framework's entry points (the
+/// [`table_glue`] functions, exported as C functions). The device number's
+/// major is the driver's, so the framework cannot use the soft state of its
+/// own instances; it implements this trait to find the device instead.
+///
+/// # Safety
+///
+/// The device [`lookup`](CharTable::lookup) returns must stay valid until
+/// the entry point that asked for it returns. The framework guarantees what
+/// the soft state of [`ModuleState`] relies on: the DDI does not detach a
+/// driver during its `open(9E)`, and a device is only removed from the table
+/// by its driver's `detach(9E)`, which must refuse while a file of the
+/// device is open (an entry point other than `open(9E)` runs only on an
+/// open file). The device numbers a device's `clone_open` returns must be
+/// found again by `lookup` (with [`same_device`](CharTable::same_device)
+/// true), as for [`Driver::instance_of_minor`].
+///
+/// A driver module that hands the framework's table to the kernel asserts
+/// the rest with `unsafe`: the `cb_ops: unsafe <expr>` form of
+/// [`module!`](crate::module!) requires that the table is a valid
+/// `'static` `cb_ops` whose entry points are the [`table_glue`] functions
+/// of a `CharTable` that finds the driver's devices (or functions that
+/// keep their rules), and that the framework stays loaded while the
+/// driver is.
+pub unsafe trait CharTable: 'static {
+    /// The device type.
+    type Device: CharDevice;
+    /// Finds the device that serves `dev` and the minor number it sees
+    /// (usually `getminor(dev)`), or `None` (`ENXIO`).
+    fn lookup(dev: sys::dev_t) -> Option<(Minor, &'static Self::Device)>;
+    /// Reports whether two minor numbers of one major number belong to the
+    /// same device; the minor a clone open returns must.
+    fn same_device(a: Minor, b: Minor) -> bool;
+}
+
+/// The character-device entry points, generic over the way a device number
+/// finds its device: the soft state of the module's own instances
+/// ([`glue`]) or a [`CharTable`] ([`table_glue`]).
+mod chario {
+    use super::*;
+
+    /// How an entry point finds the device that serves a device number.
+    pub(super) trait Lookup {
+        /// The device type.
+        type Dev: CharDevice;
+        /// Finds the device of `dev` and the minor number it sees.
+        ///
+        /// # Safety
+        /// Called only from an entry point that the kernel called for `dev`.
+        unsafe fn find(dev: sys::dev_t) -> Option<(Minor, &'static Self::Dev)>;
+        /// Reports whether two minor numbers of one major number belong to
+        /// the same device; a clone open must stay on its device.
+        fn same(a: Minor, b: Minor) -> bool;
+    }
+
+    /// The soft state of the module's own instances.
+    pub(super) struct ModuleLookup<D>(core::marker::PhantomData<D>);
+
+    impl<D: ModuleDef> Lookup for ModuleLookup<D>
+    where
+        D::Instance: CharDevice,
+    {
+        type Dev = D::Instance;
+        unsafe fn find(dev: sys::dev_t) -> Option<(Minor, &'static D::Instance)> {
+            // SAFETY: as the caller promises; the framework does not detach
+            // an instance while one of its entry points runs.
+            unsafe { D::state().instance_for_dev(dev) }
+        }
+        fn same(a: Minor, b: Minor) -> bool {
+            D::instance_of_minor(a) == D::instance_of_minor(b)
+        }
+    }
+
+    /// A [`CharTable`] of another module's devices.
+    pub(super) struct TableLookup<T>(core::marker::PhantomData<T>);
+
+    impl<T: CharTable> Lookup for TableLookup<T> {
+        type Dev = T::Device;
+        unsafe fn find(dev: sys::dev_t) -> Option<(Minor, &'static T::Device)> {
+            T::lookup(dev)
+        }
+        fn same(a: Minor, b: Minor) -> bool {
+            T::same_device(a, b)
+        }
+    }
+
+    pub(super) unsafe fn open_in<L: Lookup>(
+        devp: *mut sys::dev_t,
+        flag: sys::c_int,
+        otyp: sys::c_int,
+        credp: *mut sys::cred_t,
+    ) -> sys::c_int {
+        let dev = unsafe { *devp };
+        let Some((minor, inst)) = (unsafe { L::find(dev) }) else { return sys::errno::ENXIO };
+        let cred = unsafe { Cred::from_raw(credp) };
+        let ctx = unsafe { Sleepable::assume() };
+        let (flags, otyp) = (OpenFlags(flag), OpenType::from_raw(otyp));
+        match inst.clone_open(minor, flags, otyp, &cred, &ctx) {
+            Ok(None) => 0,
+            Ok(Some(clone)) => {
+                if !L::same(clone, minor) {
+                    // The driver's open state is keyed by the clone minor, so
+                    // let it undo that before the open fails.
+                    let _ = inst.close(clone, flags, otyp, &cred, &ctx);
+                    return sys::errno::ENXIO;
+                }
+                unsafe { *devp = sys::makedevice(sys::getmajor(dev), clone.0) };
+                0
+            }
+            Err(e) => e.get(),
+        }
+    }
+
+    pub(super) unsafe fn close_in<L: Lookup>(
+        dev: sys::dev_t,
+        flag: sys::c_int,
+        otyp: sys::c_int,
+        credp: *mut sys::cred_t,
+    ) -> sys::c_int {
+        let Some((minor, inst)) = (unsafe { L::find(dev) }) else { return sys::errno::ENXIO };
+        let cred = unsafe { Cred::from_raw(credp) };
+        let ctx = unsafe { Sleepable::assume() };
+        Errno::into_c(inst.close(minor, OpenFlags(flag), OpenType::from_raw(otyp), &cred, &ctx))
+    }
+
+    pub(super) unsafe fn read_in<L: Lookup>(
+        dev: sys::dev_t,
+        uiop: *mut sys::uio_t,
+        credp: *mut sys::cred_t,
+    ) -> sys::c_int {
+        let Some((minor, inst)) = (unsafe { L::find(dev) }) else { return sys::errno::ENXIO };
+        let cred = unsafe { Cred::from_raw(credp) };
+        let mut uio = unsafe { Uio::from_raw(uiop) };
+        let ctx = unsafe { Sleepable::assume() };
+        Errno::into_c(inst.read(minor, &mut uio, &cred, &ctx))
+    }
+
+    pub(super) unsafe fn write_in<L: Lookup>(
+        dev: sys::dev_t,
+        uiop: *mut sys::uio_t,
+        credp: *mut sys::cred_t,
+    ) -> sys::c_int {
+        let Some((minor, inst)) = (unsafe { L::find(dev) }) else { return sys::errno::ENXIO };
+        let cred = unsafe { Cred::from_raw(credp) };
+        let mut uio = unsafe { Uio::from_raw(uiop) };
+        let ctx = unsafe { Sleepable::assume() };
+        Errno::into_c(inst.write(minor, &mut uio, &cred, &ctx))
+    }
+
+    pub(super) unsafe fn ioctl_in<L: Lookup>(
+        dev: sys::dev_t,
+        cmd: sys::c_int,
+        arg: sys::intptr_t,
+        mode: sys::c_int,
+        credp: *mut sys::cred_t,
+        rvalp: *mut sys::c_int,
+    ) -> sys::c_int {
+        let Some((minor, inst)) = (unsafe { L::find(dev) }) else { return sys::errno::ENXIO };
+        let cred = unsafe { Cred::from_raw(credp) };
+        let ctx = unsafe { Sleepable::assume() };
+        match inst.ioctl(minor, IoctlCmd(cmd), IoctlArg::from_entry(arg, mode, dev), &cred, &ctx) {
+            Ok(rv) => {
+                if !rvalp.is_null() {
+                    unsafe { *rvalp = rv };
+                }
+                0
+            }
+            Err(e) => e.get(),
+        }
+    }
+
+    pub(super) unsafe fn chpoll_in<L: Lookup>(
+        dev: sys::dev_t,
+        events: sys::c_short,
+        anyyet: sys::c_int,
+        reventsp: *mut sys::c_short,
+        phpp: *mut *mut crate::sys::pollhead,
+    ) -> sys::c_int {
+        let Some((minor, inst)) = (unsafe { L::find(dev) }) else { return sys::errno::ENXIO };
+        let events = PollEvents::from_bits(events);
+        match inst.chpoll(minor, events, anyyet != 0) {
+            Ok((ready, reg)) => {
+                let ready = ready.intersection(events.union(PollEvents::ALWAYS));
+                if !reventsp.is_null() {
+                    unsafe { *reventsp = ready.bits() };
+                }
+                if poll::must_register(events, ready, anyyet != 0) && !phpp.is_null() {
+                    unsafe { *phpp = reg.as_raw() };
+                }
+                0
+            }
+            Err(e) => e.get(),
+        }
+    }
+
+    pub(super) unsafe fn devmap_in<L: Lookup>(
+        dev: sys::dev_t,
+        dhp: sys::devmap_cookie_t,
+        off: sys::offset_t,
+        len: sys::size_t,
+        maplen: *mut sys::size_t,
+        model: sys::uint_t,
+    ) -> sys::c_int {
+        let Some((minor, inst)) = (unsafe { L::find(dev) }) else { return sys::errno::ENXIO };
+        // The devmap framework's segdev_create looks the device's vnode up
+        // with specfind, which only finds vnodes whose path is visible in
+        // the caller's zone, and dereferences NULL otherwise (a descriptor
+        // passed into another zone, a vnode without a path). Refuse such a
+        // mapping here, before the framework gets there
+        // (docs/DESIGN.md section 5.12). The lookup is private, so only
+        // modules built with the private tier have the guard; only they can
+        // create pathless vnodes.
+        #[cfg(feature = "unstable-gate-cda5b9a49f")]
+        if !crate::private::fd::mappable(dev) {
+            return sys::errno::ENXIO;
+        }
+        // A negative offset cannot name anything; offset_t is signed only
+        // because it is shared with seek offsets.
+        let Ok(off) = u64::try_from(off) else { return sys::errno::EINVAL };
+        // devmap(9E) is called from mmap(2), in the context of the mapping
+        // process, where blocking is allowed.
+        let ctx = unsafe { Sleepable::assume() };
+        // `model` is the caller's DATAMODEL_* value, which shares its bits
+        // with DDI_MODEL_*.
+        let ilp32 = (model as sys::c_int) & sys::DDI_MODEL_MASK == sys::model_t::DDI_MODEL_ILP32.0;
+        let model = if ilp32 { DataModel::Ilp32 } else { DataModel::Lp64 };
+        let handle = DevmapHandle { raw: dhp, _call: core::marker::PhantomData };
+        // mmap(2) passes the length as the caller gave it, so the last piece
+        // may be validated up to the end of its page, but not beyond.
+        let page = unsafe { sys::ptob(1) } as usize;
+        match inst.devmap(minor, handle, off, len, model, &ctx) {
+            Ok(n) if n != 0 && n % page == 0 && (n <= len || n - len < page) && !maplen.is_null() => {
+                unsafe { *maplen = n };
+                0
+            }
+            // Nothing, a partial page or more than was asked for is a driver
+            // bug; refuse the mapping rather than let the framework map beyond
+            // the request, reject the length, or call again for ever (its
+            // loop only advances by the validated length).
+            Ok(_) => sys::errno::EINVAL,
+            Err(e) => e.get(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments, reason = "the shape of segmap(9E)")]
+    pub(super) unsafe fn segmap_in<L: Lookup>(
+        dev: sys::dev_t,
+        off: sys::off_t,
+        asp: *mut sys::addrspace,
+        addrp: *mut sys::caddr_t,
+        len: sys::off_t,
+        prot: sys::c_uint,
+        maxprot: sys::c_uint,
+        flags: sys::c_uint,
+        credp: *mut sys::cred_t,
+    ) -> sys::c_int {
+        let Some((minor, inst)) = (unsafe { L::find(dev) }) else { return sys::errno::ENXIO };
+        let (Ok(uoff), Ok(ulen)) = (u64::try_from(off), usize::try_from(len)) else { return sys::errno::EINVAL };
+        // segmap(9E) is called from mmap(2), in the mapping process.
+        let ctx = unsafe { Sleepable::assume() };
+        let req = MapRequest { off: uoff, len: ulen, prot, maxprot, flags };
+        if let Err(e) = inst.segmap_check(minor, &req, &ctx) {
+            return e.get();
+        }
+        unsafe { sys::ddi_devmap_segmap(dev, off, asp, addrp, len, prot, maxprot, flags, credp) }
+    }
+}
+
+/// The character-device entry points of a module that serves devices other
+/// modules attach, found through a [`CharTable`] instead of the module's own
+/// soft state. The serving module exports them as C functions (for example
+/// `#[unsafe(no_mangle)] pub unsafe extern "C" fn mydrv_open(...)` calling
+/// [`table_glue::open`]), and the attaching drivers put those into their
+/// `cb_ops`, with the `cb_ops: unsafe <expr>` form of
+/// [`module!`](crate::module!) for a Rust driver. The `unsafe` there is
+/// the driver's assertion that the table is a valid `'static` `cb_ops` made
+/// of these functions (or of functions that keep their rules) for a
+/// [`CharTable`] that finds the driver's devices, and that the serving
+/// module stays loaded while the driver is; the macro's documentation
+/// spells it out. The behaviour is that of the functions in [`glue`]: the
+/// same clone-open rule, the same `devmap(9E)` guard and length checks,
+/// the same poll registration rule.
+#[allow(clippy::missing_safety_doc)]
+pub mod table_glue {
+    use super::*;
+
+    /// The `open(9E)` entry point for the devices of a [`CharTable`].
+    pub unsafe extern "C" fn open<T: CharTable>(
+        devp: *mut sys::dev_t,
+        flag: sys::c_int,
+        otyp: sys::c_int,
+        credp: *mut sys::cred_t,
+    ) -> sys::c_int {
+        // SAFETY: the caller is the kernel, calling the entry point.
+        unsafe { super::chario::open_in::<super::chario::TableLookup<T>>(devp, flag, otyp, credp) }
+    }
+
+    /// The `close(9E)` entry point for the devices of a [`CharTable`].
+    pub unsafe extern "C" fn close<T: CharTable>(
+        dev: sys::dev_t,
+        flag: sys::c_int,
+        otyp: sys::c_int,
+        credp: *mut sys::cred_t,
+    ) -> sys::c_int {
+        // SAFETY: the caller is the kernel, calling the entry point.
+        unsafe { super::chario::close_in::<super::chario::TableLookup<T>>(dev, flag, otyp, credp) }
+    }
+
+    /// The `read(9E)` entry point for the devices of a [`CharTable`].
+    pub unsafe extern "C" fn read<T: CharTable>(
+        dev: sys::dev_t,
+        uiop: *mut sys::uio_t,
+        credp: *mut sys::cred_t,
+    ) -> sys::c_int {
+        // SAFETY: the caller is the kernel, calling the entry point.
+        unsafe { super::chario::read_in::<super::chario::TableLookup<T>>(dev, uiop, credp) }
+    }
+
+    /// The `write(9E)` entry point for the devices of a [`CharTable`].
+    pub unsafe extern "C" fn write<T: CharTable>(
+        dev: sys::dev_t,
+        uiop: *mut sys::uio_t,
+        credp: *mut sys::cred_t,
+    ) -> sys::c_int {
+        // SAFETY: the caller is the kernel, calling the entry point.
+        unsafe { super::chario::write_in::<super::chario::TableLookup<T>>(dev, uiop, credp) }
+    }
+
+    /// The `ioctl(9E)` entry point for the devices of a [`CharTable`].
+    pub unsafe extern "C" fn ioctl<T: CharTable>(
+        dev: sys::dev_t,
+        cmd: sys::c_int,
+        arg: sys::intptr_t,
+        mode: sys::c_int,
+        credp: *mut sys::cred_t,
+        rvalp: *mut sys::c_int,
+    ) -> sys::c_int {
+        // SAFETY: the caller is the kernel, calling the entry point.
+        unsafe { super::chario::ioctl_in::<super::chario::TableLookup<T>>(dev, cmd, arg, mode, credp, rvalp) }
+    }
+
+    /// The `chpoll(9E)` entry point for the devices of a [`CharTable`].
+    pub unsafe extern "C" fn chpoll<T: CharTable>(
+        dev: sys::dev_t,
+        events: sys::c_short,
+        anyyet: sys::c_int,
+        reventsp: *mut sys::c_short,
+        phpp: *mut *mut crate::sys::pollhead,
+    ) -> sys::c_int {
+        // SAFETY: the caller is the kernel, calling the entry point.
+        unsafe { super::chario::chpoll_in::<super::chario::TableLookup<T>>(dev, events, anyyet, reventsp, phpp) }
+    }
+
+    /// The `devmap(9E)` entry point for the devices of a [`CharTable`], installed by the
+    /// `ops: [char, devmap]` form of [`module!`](crate::module!).
+    pub unsafe extern "C" fn devmap<T: CharTable>(
+        dev: sys::dev_t,
+        dhp: sys::devmap_cookie_t,
+        off: sys::offset_t,
+        len: sys::size_t,
+        maplen: *mut sys::size_t,
+        model: sys::uint_t,
+    ) -> sys::c_int {
+        // SAFETY: the caller is the kernel, calling the entry point.
+        unsafe { super::chario::devmap_in::<super::chario::TableLookup<T>>(dev, dhp, off, len, maplen, model) }
+    }
+
+    /// The `segmap(9E)` entry point of `ops: [char, devmap]`: runs
+    /// [`CharDevice::segmap_check`], then `ddi_devmap_segmap(9F)`.
+    #[allow(clippy::too_many_arguments, reason = "the shape of segmap(9E)")]
+    pub unsafe extern "C" fn segmap<T: CharTable>(
+        dev: sys::dev_t,
+        off: sys::off_t,
+        asp: *mut sys::addrspace,
+        addrp: *mut sys::caddr_t,
+        len: sys::off_t,
+        prot: sys::c_uint,
+        maxprot: sys::c_uint,
+        flags: sys::c_uint,
+        credp: *mut sys::cred_t,
+    ) -> sys::c_int {
+        // SAFETY: the caller is the kernel, calling the entry point.
+        unsafe {
+            super::chario::segmap_in::<super::chario::TableLookup<T>>(
+                dev, off, asp, addrp, len, prot, maxprot, flags, credp,
+            )
+        }
+    }
+}
+
 /// The C-ABI functions the macro points the kernel at.
 ///
 /// All of them are generic over the driver type and are monomorphised once
@@ -337,6 +814,11 @@ pub mod glue {
     /// the module.
     pub unsafe fn init<D: ModuleDef>() -> sys::c_int {
         const { align_ok::<D::Instance>() };
+        // SAFETY: _init(9E) runs in kernel context and may sleep.
+        let ctx = unsafe { Sleepable::assume() };
+        if let Err(e) = D::load(&ctx) {
+            return e.get();
+        }
         let st = D::state();
         let mut soft: *mut sys::c_void = core::ptr::null_mut();
         let r =
@@ -497,25 +979,8 @@ pub mod glue {
     where
         D::Instance: CharDevice,
     {
-        let dev = unsafe { *devp };
-        let Some((minor, inst)) = (unsafe { D::state().instance_for_dev(dev) }) else { return sys::errno::ENXIO };
-        let cred = unsafe { Cred::from_raw(credp) };
-        let ctx = unsafe { Sleepable::assume() };
-        let (flags, otyp) = (OpenFlags(flag), OpenType::from_raw(otyp));
-        match inst.clone_open(minor, flags, otyp, &cred, &ctx) {
-            Ok(None) => 0,
-            Ok(Some(clone)) => {
-                if D::instance_of_minor(clone) != D::instance_of_minor(minor) {
-                    // The driver's open state is keyed by the clone minor, so
-                    // let it undo that before the open fails.
-                    let _ = inst.close(clone, flags, otyp, &cred, &ctx);
-                    return sys::errno::ENXIO;
-                }
-                unsafe { *devp = sys::makedevice(sys::getmajor(dev), clone.0) };
-                0
-            }
-            Err(e) => e.get(),
-        }
+        // SAFETY: the caller is the kernel, calling the entry point.
+        unsafe { super::chario::open_in::<super::chario::ModuleLookup<D>>(devp, flag, otyp, credp) }
     }
 
     /// The `close(9E)` entry point for a [`CharDevice`].
@@ -528,10 +993,8 @@ pub mod glue {
     where
         D::Instance: CharDevice,
     {
-        let Some((minor, inst)) = (unsafe { D::state().instance_for_dev(dev) }) else { return sys::errno::ENXIO };
-        let cred = unsafe { Cred::from_raw(credp) };
-        let ctx = unsafe { Sleepable::assume() };
-        Errno::into_c(inst.close(minor, OpenFlags(flag), OpenType::from_raw(otyp), &cred, &ctx))
+        // SAFETY: the caller is the kernel, calling the entry point.
+        unsafe { super::chario::close_in::<super::chario::ModuleLookup<D>>(dev, flag, otyp, credp) }
     }
 
     /// The `read(9E)` entry point for a [`CharDevice`].
@@ -543,11 +1006,8 @@ pub mod glue {
     where
         D::Instance: CharDevice,
     {
-        let Some((minor, inst)) = (unsafe { D::state().instance_for_dev(dev) }) else { return sys::errno::ENXIO };
-        let cred = unsafe { Cred::from_raw(credp) };
-        let mut uio = unsafe { Uio::from_raw(uiop) };
-        let ctx = unsafe { Sleepable::assume() };
-        Errno::into_c(inst.read(minor, &mut uio, &cred, &ctx))
+        // SAFETY: the caller is the kernel, calling the entry point.
+        unsafe { super::chario::read_in::<super::chario::ModuleLookup<D>>(dev, uiop, credp) }
     }
 
     /// The `write(9E)` entry point for a [`CharDevice`].
@@ -559,11 +1019,8 @@ pub mod glue {
     where
         D::Instance: CharDevice,
     {
-        let Some((minor, inst)) = (unsafe { D::state().instance_for_dev(dev) }) else { return sys::errno::ENXIO };
-        let cred = unsafe { Cred::from_raw(credp) };
-        let mut uio = unsafe { Uio::from_raw(uiop) };
-        let ctx = unsafe { Sleepable::assume() };
-        Errno::into_c(inst.write(minor, &mut uio, &cred, &ctx))
+        // SAFETY: the caller is the kernel, calling the entry point.
+        unsafe { super::chario::write_in::<super::chario::ModuleLookup<D>>(dev, uiop, credp) }
     }
 
     /// The `ioctl(9E)` entry point for a [`CharDevice`].
@@ -578,18 +1035,23 @@ pub mod glue {
     where
         D::Instance: CharDevice,
     {
-        let Some((minor, inst)) = (unsafe { D::state().instance_for_dev(dev) }) else { return sys::errno::ENXIO };
-        let cred = unsafe { Cred::from_raw(credp) };
-        let ctx = unsafe { Sleepable::assume() };
-        match inst.ioctl(minor, IoctlCmd(cmd), IoctlArg::new(arg, mode), &cred, &ctx) {
-            Ok(rv) => {
-                if !rvalp.is_null() {
-                    unsafe { *rvalp = rv };
-                }
-                0
-            }
-            Err(e) => e.get(),
-        }
+        // SAFETY: the caller is the kernel, calling the entry point.
+        unsafe { super::chario::ioctl_in::<super::chario::ModuleLookup<D>>(dev, cmd, arg, mode, credp, rvalp) }
+    }
+
+    /// The `chpoll(9E)` entry point for a [`CharDevice`].
+    pub unsafe extern "C" fn chpoll<D: ModuleDef>(
+        dev: sys::dev_t,
+        events: sys::c_short,
+        anyyet: sys::c_int,
+        reventsp: *mut sys::c_short,
+        phpp: *mut *mut crate::sys::pollhead,
+    ) -> sys::c_int
+    where
+        D::Instance: CharDevice,
+    {
+        // SAFETY: the caller is the kernel, calling the entry point.
+        unsafe { super::chario::chpoll_in::<super::chario::ModuleLookup<D>>(dev, events, anyyet, reventsp, phpp) }
     }
 
     /// The `devmap(9E)` entry point for a [`CharDevice`], installed by the
@@ -605,32 +1067,32 @@ pub mod glue {
     where
         D::Instance: CharDevice,
     {
-        let Some((minor, inst)) = (unsafe { D::state().instance_for_dev(dev) }) else { return sys::errno::ENXIO };
-        // A negative offset cannot name anything; offset_t is signed only
-        // because it is shared with seek offsets.
-        let Ok(off) = u64::try_from(off) else { return sys::errno::EINVAL };
-        // devmap(9E) is called from mmap(2), in the context of the mapping
-        // process, where blocking is allowed.
-        let ctx = unsafe { Sleepable::assume() };
-        // `model` is the caller's DATAMODEL_* value, which shares its bits
-        // with DDI_MODEL_*.
-        let ilp32 = (model as sys::c_int) & sys::DDI_MODEL_MASK == sys::model_t::DDI_MODEL_ILP32.0;
-        let model = if ilp32 { DataModel::Ilp32 } else { DataModel::Lp64 };
-        let handle = DevmapHandle { raw: dhp, _call: core::marker::PhantomData };
-        // mmap(2) passes the length as the caller gave it, so the last piece
-        // may be validated up to the end of its page, but not beyond.
-        let page = unsafe { sys::ptob(1) } as usize;
-        match inst.devmap(minor, handle, off, len, model, &ctx) {
-            Ok(n) if n != 0 && n % page == 0 && (n <= len || n - len < page) && !maplen.is_null() => {
-                unsafe { *maplen = n };
-                0
-            }
-            // Nothing, a partial page or more than was asked for is a driver
-            // bug; refuse the mapping rather than let the framework map beyond
-            // the request, reject the length, or call again for ever (its
-            // loop only advances by the validated length).
-            Ok(_) => sys::errno::EINVAL,
-            Err(e) => e.get(),
+        // SAFETY: the caller is the kernel, calling the entry point.
+        unsafe { super::chario::devmap_in::<super::chario::ModuleLookup<D>>(dev, dhp, off, len, maplen, model) }
+    }
+
+    /// The `segmap(9E)` entry point of `ops: [char, devmap]`: runs
+    /// [`CharDevice::segmap_check`], then `ddi_devmap_segmap(9F)`.
+    #[allow(clippy::too_many_arguments, reason = "the shape of segmap(9E)")]
+    pub unsafe extern "C" fn segmap<D: ModuleDef>(
+        dev: sys::dev_t,
+        off: sys::off_t,
+        asp: *mut sys::addrspace,
+        addrp: *mut sys::caddr_t,
+        len: sys::off_t,
+        prot: sys::c_uint,
+        maxprot: sys::c_uint,
+        flags: sys::c_uint,
+        credp: *mut sys::cred_t,
+    ) -> sys::c_int
+    where
+        D::Instance: CharDevice,
+    {
+        // SAFETY: the caller is the kernel, calling the entry point.
+        unsafe {
+            super::chario::segmap_in::<super::chario::ModuleLookup<D>>(
+                dev, off, asp, addrp, len, prot, maxprot, flags, credp,
+            )
         }
     }
 
@@ -740,8 +1202,10 @@ pub mod glue {
 /// implements. `[char]` wires the [`CharDevice`] methods into `cb_ops`;
 /// `[char, devmap]` does the same and also makes the device mappable
 /// through the devmap framework: [`CharDevice::devmap`] becomes the
-/// `devmap(9E)` entry point, `ddi_devmap_segmap(9F)` the `segmap(9E)` entry
-/// point, and `D_DEVMAP` is set in `cb_flag`. An empty list produces a
+/// `devmap(9E)` entry point, glue that runs [`CharDevice::segmap_check`]
+/// and then `ddi_devmap_segmap(9F)` the `segmap(9E)` entry point, and
+/// `D_DEVMAP` is set in `cb_flag`. Both character forms install
+/// [`CharDevice::chpoll`] as `chpoll(9E)`. An empty list produces a
 /// module whose `cb_ops` slots all return `ENXIO`.
 ///
 /// ```ignore
@@ -750,8 +1214,72 @@ pub mod glue {
 ///     ops: [char],
 /// }
 /// ```
+///
+/// The `cb_ops: unsafe <expr>` form takes the driver's `cb_ops` from
+/// elsewhere, for a driver whose character devices a framework module
+/// serves through [`table_glue`] (illumos-drm's DRM drivers point theirs
+/// at `misc/drm`). `getinfo(9E)`, `attach(9E)`, `detach(9E)` and
+/// `quiesce(9E)` stay the driver's own; the instance type need not
+/// implement [`CharDevice`]. The expression is a `*mut cb_ops` constant
+/// expression, evaluated inside an `unsafe` block, and the `unsafe` before
+/// it is the invoker's assertion that the kernel may use the table:
+///
+/// - it points to a valid, initialised `cb_ops` (`cb_rev` is `CB_REV`, and
+///   every entry point is a function or a correctly typed stub such as the
+///   ones in [`glue`]) that stays in place and valid for as long as the
+///   module is loaded, as a `static` does;
+/// - its entry points are the [`table_glue`] functions of a [`CharTable`]
+///   that finds this driver's devices, or functions that keep the same
+///   rules (the framework module's exported wrappers around them), and
+///   that module stays loaded while the driver is.
+///
+/// The kernel calls through the table at the first `open(2)` of a minor
+/// node, so a null or dangling pointer would be dereferenced there. Safe
+/// code cannot pass one; without `unsafe` the macro does not match:
+///
+/// ```compile_fail
+/// struct MyDrm;
+/// impl ddi::Driver for MyDrm {
+///     type Instance = ();
+///     const LINKINFO: &'static core::ffi::CStr = c"my DRM driver";
+///     fn attach(_node: ddi::OwnNode, _ctx: &ddi::Sleepable) -> Result<(), ddi::DdiError> {
+///         Ok(())
+///     }
+/// }
+/// ddi::module! {
+///     driver: MyDrm,
+///     cb_ops: core::ptr::null_mut(),
+/// }
+/// # fn main() {}
+/// ```
+///
+/// The framework module's table, with the assertion:
+///
+/// ```no_run
+/// struct MyDrm;
+/// impl ddi::Driver for MyDrm {
+///     type Instance = ();
+///     const LINKINFO: &'static core::ffi::CStr = c"my DRM driver";
+///     fn attach(_node: ddi::OwnNode, _ctx: &ddi::Sleepable) -> Result<(), ddi::DdiError> {
+///         Ok(())
+///     }
+/// }
+/// unsafe extern "C" {
+///     /// The `cb_ops` that `misc/drm` exports, made of `table_glue`
+///     /// entry points.
+///     static mut drm_cb_ops: ddi::sys::cb_ops;
+/// }
+/// ddi::module! {
+///     driver: MyDrm,
+///     cb_ops: unsafe &raw mut drm_cb_ops,
+/// }
+/// # fn main() {}
+/// ```
 #[macro_export]
 macro_rules! module {
+    (driver: $drv:ty, cb_ops: unsafe $cbops:expr $(,)?) => {
+        $crate::module!(@common $drv, unsafe $cbops);
+    };
     (driver: $drv:ty, ops: [char] $(,)?) => {
         $crate::module!(@common $drv);
         $crate::module!(@cb_ops $drv,
@@ -762,6 +1290,7 @@ macro_rules! module {
             ioctl: Some($crate::module::glue::ioctl::<$drv>),
             devmap: Some($crate::module::glue::nodev_devmap),
             segmap: Some($crate::module::glue::nodev_segmap),
+            chpoll: Some($crate::module::glue::chpoll::<$drv>),
             flag: 0);
     };
     (driver: $drv:ty, ops: [char, devmap] $(,)?) => {
@@ -773,7 +1302,8 @@ macro_rules! module {
             write: Some($crate::module::glue::write::<$drv>),
             ioctl: Some($crate::module::glue::ioctl::<$drv>),
             devmap: Some($crate::module::glue::devmap::<$drv>),
-            segmap: Some($crate::sys::ddi_devmap_segmap),
+            segmap: Some($crate::module::glue::segmap::<$drv>),
+            chpoll: Some($crate::module::glue::chpoll::<$drv>),
             flag: $crate::sys::D_DEVMAP);
     };
     (driver: $drv:ty, ops: [] $(,)?) => {
@@ -786,10 +1316,11 @@ macro_rules! module {
             ioctl: Some($crate::module::glue::nodev_ioctl),
             devmap: Some($crate::module::glue::nodev_devmap),
             segmap: Some($crate::module::glue::nodev_segmap),
+            chpoll: Some($crate::sys::nochpoll),
             flag: 0);
     };
     (@cb_ops $drv:ty, open: $open:expr, close: $close:expr, read: $read:expr, write: $write:expr, ioctl: $ioctl:expr,
-     devmap: $devmap:expr, segmap: $segmap:expr, flag: $flag:expr) => {
+     devmap: $devmap:expr, segmap: $segmap:expr, chpoll: $chpoll:expr, flag: $flag:expr) => {
         static __DDI_CB_OPS: $crate::module::StaticCell<$crate::sys::cb_ops> =
             $crate::module::StaticCell::new($crate::sys::cb_ops {
                 cb_open: $open,
@@ -803,7 +1334,7 @@ macro_rules! module {
                 cb_devmap: $devmap,
                 cb_mmap: Some($crate::module::glue::nodev_mmap),
                 cb_segmap: $segmap,
-                cb_chpoll: Some($crate::sys::nochpoll),
+                cb_chpoll: $chpoll,
                 cb_prop_op: Some($crate::sys::ddi_prop_op),
                 cb_str: ::core::ptr::null_mut(),
                 cb_flag: $crate::sys::D_MP | $crate::sys::D_64BIT | $crate::sys::D_NEW | $flag,
@@ -813,6 +1344,9 @@ macro_rules! module {
             });
     };
     (@common $drv:ty) => {
+        $crate::module!(@common $drv, unsafe __DDI_CB_OPS.get());
+    };
+    (@common $drv:ty, unsafe $cbops:expr) => {
         static __DDI_STATE: $crate::module::ModuleState<$drv> = $crate::module::ModuleState::new();
 
         static __DDI_DEV_OPS: $crate::module::StaticCell<$crate::sys::dev_ops> =
@@ -825,7 +1359,14 @@ macro_rules! module {
                 devo_attach: Some($crate::module::glue::attach::<$drv>),
                 devo_detach: Some($crate::module::glue::detach::<$drv>),
                 devo_reset: Some($crate::module::glue::nodev_reset),
-                devo_cb_ops: __DDI_CB_OPS.get(),
+                devo_cb_ops: {
+                    // SAFETY: the invoker's assertion, written as
+                    // `cb_ops: unsafe <expr>` (the macro's documentation),
+                    // or the module's own table.
+                    #[allow(unused_unsafe)]
+                    let cb_ops: *mut $crate::sys::cb_ops = unsafe { $cbops };
+                    cb_ops
+                },
                 devo_bus_ops: ::core::ptr::null_mut(),
                 devo_power: Some($crate::module::glue::nodev_power),
                 devo_quiesce: Some($crate::module::glue::quiesce::<$drv>),
