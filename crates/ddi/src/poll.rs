@@ -25,15 +25,65 @@
 //!   [`CharDevice::chpoll`](crate::CharDevice::chpoll) returns one in every
 //!   case and cannot forget it.
 //!
-//! A head is usually allocated with [`KBox::pin`](crate::KBox::pin) when
-//! the file is opened and dropped in `close(9E)`, or kept for the lifetime
-//! of the instance in a [`PollHeads`] array and cleaned in `close(9E)`.
+//! `pollhead_clean(9F)` may only be called from user or kernel context, so
+//! a head must not be dropped in interrupt context. The types enforce it
+//! where they can, and a runtime guard backs them where they cannot:
+//!
+//! * A bare [`PollHead`] is `!Send`: it is dropped on the thread that owns
+//!   it and cannot be moved into a timeout, a soft interrupt handler or
+//!   any other state that crosses threads.
+//! * A head that must cross threads lives in a [`PollBox`] (its own pinned
+//!   allocation) or a [`PollHeads`] array. Both are `Send`; their owners
+//!   free them with [`PollBox::release`] or in thread context. Where the
+//!   private tier is built in (feature `unstable-gate-cda5b9a49f`), an
+//!   implicit drop in interrupt context is detected with
+//!   `servicing_interrupt` and the heads are leaked with a warning instead
+//!   of being cleaned there; [`leaked_heads`] counts them. Without the
+//!   private tier the drop cannot be detected (`docs/DESIGN.md` section
+//!   5.12).
+//!
+//! A head is usually a [`PollBox`] allocated when the file is opened and
+//! released in `close(9E)`, or kept for the lifetime of the instance in a
+//! [`PollHeads`] array and cleaned in `close(9E)`.
+//!
+//! A pinned bare head cannot be handed to a soft interrupt handler, which
+//! could drop it in interrupt context:
+//!
+//! ```compile_fail,E0277
+//! use core::pin::Pin;
+//! use ddi::intr::{Claimed, SoftInterruptHandler};
+//! use ddi::{Atomic, KBox, PollHead};
+//! struct Dropper(ddi::Mutex<Option<Pin<KBox<PollHead>>>>);
+//! impl SoftInterruptHandler for Dropper {
+//!     fn handle(&self, _ctx: &Atomic) -> Claimed {
+//!         drop(self.0.lock().take());
+//!         Claimed::Yes
+//!     }
+//! }
+//! ```
+//!
+//! A [`PollBox`] can, because its drop is guarded:
+//!
+//! ```no_run
+//! use ddi::intr::{Claimed, SoftInterruptHandler};
+//! use ddi::{Atomic, PollBox};
+//! struct Dropper(ddi::Mutex<Option<PollBox>>);
+//! impl SoftInterruptHandler for Dropper {
+//!     fn handle(&self, _ctx: &Atomic) -> Claimed {
+//!         drop(self.0.lock().take());
+//!         Claimed::Yes
+//!     }
+//! }
+//! ```
 
 use core::cell::UnsafeCell;
 use core::marker::{PhantomData, PhantomPinned};
+use core::mem::ManuallyDrop;
 use core::pin::Pin;
 use core::ptr::NonNull;
+use core::sync::atomic::{AtomicU64, Ordering};
 
+use crate::kmem::KBox;
 use crate::sys;
 
 /// A set of `poll(2)` event bits (`POLLIN`, `POLLOUT` and so on), as
@@ -58,6 +108,11 @@ impl PollEvents {
     pub const ERR: PollEvents = PollEvents(sys::POLLERR);
     /// The device has been disconnected; reported only (`POLLHUP`).
     pub const HUP: PollEvents = PollEvents(sys::POLLHUP);
+    /// The descriptor is invalid; reported only (`POLLNVAL`).
+    pub const NVAL: PollEvents = PollEvents(sys::POLLNVAL);
+    /// The events `poll(2)` reports whether they were requested or not:
+    /// `POLLERR`, `POLLHUP` and `POLLNVAL`.
+    pub const ALWAYS: PollEvents = PollEvents(sys::POLLERR | sys::POLLHUP | sys::POLLNVAL);
     /// Edge-triggered polling through `/dev/poll` or `epoll(7)`; requested
     /// only (`POLLET`).
     pub const ET: PollEvents = PollEvents(sys::POLLET);
@@ -91,8 +146,10 @@ impl PollEvents {
 /// The head of the list of threads polling one minor device, a `struct
 /// pollhead`. See the [module documentation](self).
 ///
-/// It is `!Unpin`: pin it (usually with [`KBox::pin`](crate::KBox::pin))
-/// before handing it to the kernel. Dropping it calls `pollhead_clean(9F)`.
+/// It is `!Unpin`: pin it before handing it to the kernel, usually in a
+/// [`PollBox`]. Dropping it calls `pollhead_clean(9F)`. It is `!Send`, so
+/// it is dropped on the thread that owns it; see the [module
+/// documentation](self) for heads that cross threads.
 ///
 /// A registration cannot be taken from a head that is not pinned:
 ///
@@ -118,11 +175,15 @@ pub struct PollHead {
     _pinned: PhantomPinned,
 }
 
+// PollHead is deliberately not Send: dropping it calls pollhead_clean(9F),
+// which is for user and kernel context only, and a value that can be sent
+// can end up dropped in an interrupt handler. PollBox and PollHeads carry
+// heads across threads behind a guarded drop.
+
 // SAFETY: the kernel serialises access to the pollhead with its own locks;
-// pollwakeup(9F) and pollhead_clean(9F) may be called from any thread, and
-// the Rust side never reads or writes the fields.
-unsafe impl Send for PollHead {}
-// SAFETY: as above; shared references only reach pollwakeup(9F).
+// pollwakeup(9F) may be called from any thread, and the Rust side never
+// reads or writes the fields. Shared references only reach pollwakeup(9F)
+// and pollhead_clean(9F) through clean(), which is for thread context.
 unsafe impl Sync for PollHead {}
 
 impl PollHead {
@@ -166,6 +227,21 @@ impl PollHead {
         // SAFETY: UnsafeCell::get never returns a null pointer.
         PollRegistration(unsafe { NonNull::new_unchecked(self.ph.get()) }, PhantomData)
     }
+
+    /// Returns a registration for a head that the instance does not own,
+    /// such as the head of an object that a file of the device holds, whose
+    /// borrow is shorter than the instance's.
+    ///
+    /// # Safety
+    /// The head must stay alive until `close(9E)` of the file being polled:
+    /// the poll framework links the poller into it after `chpoll(9E)` has
+    /// returned, while it holds that file open. Dropping the head earlier
+    /// leaves the kernel with a dangling pointer.
+    pub unsafe fn registration_unchecked<'a>(self: Pin<&Self>) -> PollRegistration<'a> {
+        // SAFETY: UnsafeCell::get never returns a null pointer; the caller
+        // guarantees the lifetime.
+        PollRegistration(unsafe { NonNull::new_unchecked(self.ph.get()) }, PhantomData)
+    }
 }
 
 impl PollHead {
@@ -195,6 +271,93 @@ impl Drop for PollHead {
     }
 }
 
+static LEAKED: AtomicU64 = AtomicU64::new(0);
+
+/// Returns how many heads were dropped in interrupt context and leaked
+/// instead of being cleaned there. Always 0 without the private tier,
+/// which provides the check.
+pub fn leaked_heads() -> u64 {
+    LEAKED.load(Ordering::Relaxed)
+}
+
+/// Reports whether the caller runs in interrupt context, where the private
+/// tier can tell; `false` otherwise.
+fn in_interrupt() -> bool {
+    #[cfg(feature = "unstable-gate-cda5b9a49f")]
+    {
+        // SAFETY: servicing_interrupt may be called from any context.
+        unsafe { illumos_kernel_private_sys::disp::servicing_interrupt() != 0 }
+    }
+    #[cfg(not(feature = "unstable-gate-cda5b9a49f"))]
+    {
+        false
+    }
+}
+
+/// Counts and reports `n` heads leaked by a drop in interrupt context.
+fn leak(n: usize, what: &str) {
+    LEAKED.fetch_add(n as u64, Ordering::Relaxed);
+    crate::kwarn!("ddi::poll: {} dropped in interrupt context; leaking it", what);
+}
+
+/// A [`PollHead`] in an allocation of its own that never moves: the head
+/// of a per-file or per-object poll source, which may cross threads.
+///
+/// Free it with [`PollBox::release`] in `close(9E)` or another thread
+/// context. An implicit drop in interrupt context, detected where the
+/// private tier is built in, leaks the allocation with a warning instead
+/// of calling `pollhead_clean(9F)` there (see the [module
+/// documentation](self)).
+pub struct PollBox(ManuallyDrop<Pin<KBox<PollHead>>>);
+
+// SAFETY: the head is Sync, and the only thread-sensitive operation, the
+// drop, is guarded in Drop (or proven by the token in release).
+unsafe impl Send for PollBox {}
+// SAFETY: shared references only reach the pinned head, which is Sync.
+unsafe impl Sync for PollBox {}
+
+impl PollBox {
+    /// Allocates a head with no pollers (`KM_SLEEP`).
+    pub fn new(ctx: &crate::Sleepable) -> PollBox {
+        PollBox(ManuallyDrop::new(KBox::pin(PollHead::new(), ctx)))
+    }
+
+    /// Allocates a head with `KM_NOSLEEP`, for paths that must not block
+    /// or must fail gracefully; `ENOMEM` when memory is short.
+    pub fn try_new() -> Result<PollBox, crate::Errno> {
+        let b = KBox::try_new(PollHead::new())?;
+        // SAFETY: the head lives in its own allocation, which the box never
+        // moves or reuses before dropping it in place.
+        Ok(PollBox(ManuallyDrop::new(unsafe { Pin::new_unchecked(b) })))
+    }
+
+    /// The pinned head.
+    pub fn head(&self) -> Pin<&PollHead> {
+        self.0.as_ref()
+    }
+
+    /// Cleans and frees the head in user or kernel context, which the
+    /// token proves.
+    pub fn release(self, _ctx: &crate::Sleepable) {
+        let mut this = ManuallyDrop::new(self);
+        // SAFETY: the box is dropped once, here; Drop does not run.
+        unsafe { ManuallyDrop::drop(&mut this.0) };
+    }
+}
+
+impl Drop for PollBox {
+    fn drop(&mut self) {
+        if in_interrupt() {
+            // The allocation stays valid for any registered poller.
+            leak(1, "a PollBox was");
+            return;
+        }
+        // SAFETY: dropped once, here; the head's Drop cleans it before the
+        // box frees the memory.
+        unsafe { ManuallyDrop::drop(&mut self.0) };
+    }
+}
+
 /// A fixed number of pollheads in one `kmem_zalloc(9F)` allocation that
 /// never moves, for a driver that keeps one head per minor number for the
 /// lifetime of the instance. Because the heads outlive the files, a
@@ -206,8 +369,9 @@ pub struct PollHeads {
     len: usize,
 }
 
-// SAFETY: the heads are Send and Sync, and the array only hands out
-// shared, pinned references to them.
+// SAFETY: the heads are Sync and the array only hands out shared, pinned
+// references to them; dropping them, the thread-sensitive operation, is
+// guarded in Drop.
 unsafe impl Send for PollHeads {}
 // SAFETY: as above.
 unsafe impl Sync for PollHeads {}
@@ -253,6 +417,11 @@ impl PollHeads {
 
 impl Drop for PollHeads {
     fn drop(&mut self) {
+        if in_interrupt() {
+            // The allocation stays valid for any registered poller.
+            leak(self.len, "a PollHeads array was");
+            return;
+        }
         for i in 0..self.len {
             // SAFETY: in bounds; each head is dropped once, which cleans it.
             unsafe { core::ptr::drop_in_place(self.ptr.as_ptr().add(i)) };

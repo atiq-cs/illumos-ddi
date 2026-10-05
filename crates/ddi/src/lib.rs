@@ -61,6 +61,8 @@ pub mod module;
 pub mod nvlist;
 pub mod pci;
 pub mod poll;
+#[cfg(feature = "unstable-gate-cda5b9a49f")]
+pub mod private;
 pub mod prop;
 pub mod regs;
 pub mod sync;
@@ -83,12 +85,12 @@ pub use ioctl::{DataModel, IoctlArg, IoctlCmd};
 pub use kmem::KBox;
 pub use kstat::{IoKstat, KstatDataType, KstatId, NamedKstat, TypedKstat};
 pub use ldi::{LdiFlags, LdiHandle, LdiIdent, LdiOpenType, LdiPropFlags};
-pub use module::{CharDevice, DevmapHandle, Driver};
+pub use module::{CharDevice, DevmapHandle, Driver, MapRequest};
 pub use nvlist::{
     AllocPolicy, KmNoSleep, KmSleep, NvEncoding, NvList, NvListRef, NvPair, NvStrings, NvValue, PackedNvList,
 };
 pub use pci::{ClassCode, IdleSpeed, PciConfig};
-pub use poll::{PollEvents, PollHead, PollHeads, PollRegistration};
+pub use poll::{PollBox, PollEvents, PollHead, PollHeads, PollRegistration};
 pub use prop::{PropBuf, PropError, PropString, PropStrings, Props, ReadOnly, ReadWrite};
 pub use regs::{AccessAttr, DataOrder, Endian, FaultMode, Reg, RegBlock, RegError, RegMap, RegValue, RepMode};
 pub use sync::{CondVar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, Semaphore, WaitResult};
@@ -110,10 +112,10 @@ pub mod prelude {
     pub use crate::kmem::KBox;
     pub use crate::kstat::{IoKstat, KstatDataType, KstatId, NamedKstat, TypedKstat};
     pub use crate::ldi::{LdiFlags, LdiHandle, LdiIdent};
-    pub use crate::module::{CharDevice, DevmapHandle, Driver};
+    pub use crate::module::{CharDevice, DevmapHandle, Driver, MapRequest};
     pub use crate::nvlist::{NvEncoding, NvList, NvListRef};
     pub use crate::pci::PciConfig;
-    pub use crate::poll::{PollEvents, PollHead, PollHeads, PollRegistration};
+    pub use crate::poll::{PollBox, PollEvents, PollHead, PollHeads, PollRegistration};
     pub use crate::prop::{PropBuf, PropError, PropString, PropStrings, Props};
     pub use crate::regs::{AccessAttr, DataOrder, Endian, FaultMode, Reg, RegBlock, RegError, RegMap, RepMode};
     pub use crate::sync::{
