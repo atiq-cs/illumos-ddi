@@ -32,11 +32,11 @@ pub type kthread_t = _kthread;
 
 /// `modctl_t`. Private, `uts/common/sys/modctl.h:499`.
 ///
-/// The framework's record of one module. The links and the names change
-/// under [`mod_lock`]; the state flags (`mod_loaded`, `mod_installed`)
-/// change while the module is held busy (`mod_busy`), some of them without
-/// `mod_lock`, so a reader that holds only `mod_lock` reads them with
-/// volatile loads and treats them as a snapshot.
+/// The framework's record of one module. The links, the names and
+/// `mod_busy` change under [`mod_lock`]; the state flags (`mod_loaded`,
+/// `mod_installed`) change while the module is held busy, some of them
+/// without `mod_lock`, so a reader that holds only `mod_lock` reads them
+/// with volatile loads and treats them as a snapshot.
 #[repr(C)]
 pub struct modctl {
     /// The next record on the `modules` list.

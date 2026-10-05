@@ -113,12 +113,25 @@ pub fn servicing_interrupt() -> bool {
 /// both find the same record. A name with a `/` matches nothing.
 ///
 /// The answer is `true` if a record of that name exists and the module is
-/// in memory (`mod_loaded`) or initialised (`mod_installed`); a record
-/// alone is not enough, since records stay after an unload. It is a
-/// snapshot: nothing is held, so the module may be loaded or unloaded
-/// right after the call. A caller that must exclude another module for
-/// good needs the other module's cooperation as well (both refusing in
-/// `_init(9E)` narrows the window to two loads racing each other).
+/// initialised (`mod_installed`: its `_init(9E)` succeeded and its
+/// `_fini(9E)` has not), or in memory (`mod_loaded`) and held busy
+/// (`mod_busy`), as it is while its `_init(9E)` or `_fini(9E)` runs. A
+/// record alone is not enough, since records stay after an unload, and
+/// neither is a module that is in memory but neither initialised nor busy:
+/// a dependency whose `_init(9E)` failed stays in memory that way
+/// (`mod_install_requisites` does not unload it, and `modunload` cannot,
+/// since `moduninstall` answers `EALREADY` for it), invisible to
+/// `modinfo(8)`, until it is loaded again. `mod_busy` changes under
+/// `mod_lock`, and `mod_installed` is set before the module is released,
+/// so the walk sees an initialising module either busy or initialised.
+///
+/// The answer is a snapshot: nothing is held, so the module may be loaded
+/// or unloaded right after the call. Two modules that each refuse in
+/// `_init(9E)` while the other is loaded exclude each other for good: each
+/// is in memory and busy before its own `_init(9E)` runs the check, and
+/// both checks hold `mod_lock`, so the check that takes it second sees the
+/// other module loading or initialised: of two loading at the same time at
+/// least one refuses.
 ///
 /// The lookup is the walk of `mod_name_to_modid` (`uts/common/os/modctl.c`,
 /// a private interface): it holds `mod_lock` only while it walks the list
@@ -172,15 +185,16 @@ pub fn module_loaded(modname: &CStr, _ctx: &Sleepable) -> bool {
     let mut mp = head;
     loop {
         // SAFETY: mp is `modules` or a record reached from it through
-        // mod_next under mod_lock, which protects the links and the names;
-        // records are never freed. The flags change while the module is
-        // busy, some without mod_lock, so they are read once each with
-        // volatile loads of single bytes, which cannot tear.
+        // mod_next under mod_lock, which protects the links, the names and
+        // mod_busy; records are never freed. The other flags change while
+        // the module is busy, some without mod_lock, so they are read once
+        // each with volatile loads of single bytes, which cannot tear.
         unsafe {
             if name_matches((*mp).mod_modname, modname) {
                 let loaded = ptr::read_volatile(&raw const (*mp).mod_loaded);
                 let installed = ptr::read_volatile(&raw const (*mp).mod_installed);
-                found = in_memory(loaded, installed);
+                let busy = ptr::read_volatile(&raw const (*mp).mod_busy);
+                found = in_memory(loaded, installed, busy);
                 break;
             }
             mp = (*mp).mod_next;
@@ -225,11 +239,12 @@ unsafe fn name_matches(name: *const c_char, want: &CStr) -> bool {
     true
 }
 
-/// Whether a module record's `mod_loaded` and `mod_installed` flags say the
-/// module is loaded: in memory, being initialised, initialised, or being
-/// finalised.
-fn in_memory(loaded: c_char, installed: c_char) -> bool {
-    loaded != 0 || installed != 0
+/// Whether a module record's `mod_loaded`, `mod_installed` and `mod_busy`
+/// flags say the module is loaded: initialised, or in memory and busy
+/// (being initialised or finalised). In memory but neither initialised nor
+/// busy is a dependency whose `_init(9E)` failed, which does not count.
+fn in_memory(loaded: c_char, installed: c_char, busy: c_char) -> bool {
+    installed != 0 || (loaded != 0 && busy != 0)
 }
 
 #[cfg(test)]
@@ -238,15 +253,21 @@ mod tests {
     use core::ffi::c_char;
     use core::ptr;
 
-    /// A record whose flags are both clear is an unloaded module; either
-    /// flag, of any non-zero value, means loaded.
+    /// Initialised, of any non-zero value, means loaded; so does in memory
+    /// and busy. In memory alone (a dependency whose `_init` failed), busy
+    /// alone (a record being looked up) and nothing do not.
     #[test]
     fn in_memory_from_flags() {
-        assert!(!in_memory(0, 0));
-        assert!(in_memory(1, 0));
-        assert!(in_memory(0, 1));
-        assert!(in_memory(1, 1));
-        assert!(in_memory(c_char::MAX, 0));
+        for busy in [0, 1] {
+            assert!(!in_memory(0, 0, busy));
+            assert!(in_memory(0, 1, busy));
+            assert!(in_memory(1, 1, busy));
+            assert!(in_memory(c_char::MAX, c_char::MAX, busy));
+        }
+        assert!(!in_memory(1, 0, 0));
+        assert!(!in_memory(c_char::MAX, 0, 0));
+        assert!(in_memory(1, 0, 1));
+        assert!(in_memory(c_char::MAX, 0, c_char::MAX));
     }
 
     /// The name comparison is `strcmp(...) == 0`, and NULL matches nothing.
