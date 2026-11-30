@@ -548,6 +548,24 @@ the soft state's: the device stays valid while an entry point of one of its
 numbers runs, because a driver's `detach(9E)` refuses while a file is open
 and the DDI does not detach during `open(9E)`.
 
+`table_glue::prop_op` lets such a framework give a device number a size,
+which specfs reports as `st_size` and as the end of the file for
+`lseek(2)` with `SEEK_END` (illumos-drm's dma-buf descriptors, whose size
+libdrm and Mesa read that way). specfs asks `prop_op(9E)` for the `Size`
+property with the common snode's mutex held (`spec_size`), and devinfo
+snapshots, `e_ddi_getprop` and layered handles call `prop_op(9E)` without
+an open file, with the node held, which the `CharTable` contract now
+covers. The glue passes every request but `Size` of a real device number
+to `ddi_prop_op(9F)` before any lookup. For `Size` it asks
+`CharDevice::size`, which gets no `Sleepable`, so that a framework cannot
+block or drop a reference under the snode mutex. It answers through the
+kernel's `ddi_prop_op_size`, so the caller's buffer is only ever written by
+the kernel. That helper registers the dynamic `Size` and `Nblocks`
+properties on the node at first use, after which a snapshot asks `Size` of
+every character minor node. Minors without a size pass on and show no
+property, as before. `module!` keeps `ddi_prop_op` for drivers with their
+own soft state.
+
 ### 5.3 Allocation context is a type, not a flag
 
 `kmem_alloc(9F)` says that `KM_SLEEP` may not be used from interrupt
