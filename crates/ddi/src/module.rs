@@ -469,9 +469,10 @@ pub unsafe trait CharTable: 'static {
     ///   device's state.
     /// - **No blocking.** specfs calls `prop_op(9E)` with the mutex of the
     ///   device number's common snode held (`spec_size` in
-    ///   `fs/specfs/specvnops.c`). Do not block, do not drop a reference
-    ///   whose release may block, and take no lock that is ever held across
-    ///   a call into specfs or while waiting for one.
+    ///   `fs/specfs/specvnops.c`). Do not sleep or wait, except to take a
+    ///   mutex that is never held across a call into specfs or while
+    ///   waiting for one, and do not drop a reference whose release may
+    ///   block.
     /// - **A stable answer.** specfs caches the answer on the common snode.
     ///   Every close of a file of the number clears it, as do the first
     ///   successful open when the cached size is zero and

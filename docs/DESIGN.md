@@ -558,8 +558,9 @@ an open file, holding the node they pass, which need not own the device
 number they pass. So the answer is `CharTable::prop_size(dev, dip)`, part
 of the trait's `unsafe` contract rather than a safe method: it must answer
 only for a device of the held node, decided before it forms a reference
-to any device, and must not block, drop a reference whose release may
-block or take a lock that is ever held across a call into specfs. A
+to any device, and must not sleep or wait except for a mutex that is
+never held across a call into specfs, nor drop a reference whose release
+may block. A
 missing `Sleepable` token would not enforce that (a safe method can still
 take a lock or drop a value whose destructor waits), so the obligation is
 written where the implementer asserts it. The glue answers a NULL name
