@@ -470,16 +470,24 @@ pub unsafe trait CharTable: 'static {
     /// - **No blocking.** specfs calls `prop_op(9E)` with the mutex of the
     ///   device number's common snode held (`spec_size` in
     ///   `fs/specfs/specvnops.c`). Do not sleep or wait, except to take a
-    ///   mutex that is never held across a call into specfs or while
-    ///   waiting for one, and do not drop a reference whose release may
-    ///   block.
+    ///   mutex that is never held across a call into specfs and never held
+    ///   while waiting for something that waits for specfs, and do not drop
+    ///   a reference whose release may block.
     /// - **A stable answer.** specfs caches the answer on the common snode.
     ///   Every close of a file of the number clears it, as do the first
     ///   successful open when the cached size is zero and
     ///   `spec_size_invalidate`; nothing clears it when the size changes.
     ///   Report a size that stays the same while a file of the number is
     ///   open.
-    fn prop_size(dev: sys::dev_t, dip: sys::dev_info_t) -> Option<u64> {
+    ///
+    /// # Safety
+    ///
+    /// The caller passes in `dip` an attached node that it holds for the
+    /// whole call, as the kernel's callers of `prop_op(9E)` do; call it
+    /// only from a `prop_op(9E)` entry point that passes on the node the
+    /// kernel gave it, or with the same guarantee. The rules above, which
+    /// rest on that hold, are the implementation's.
+    unsafe fn prop_size(dev: sys::dev_t, dip: sys::dev_info_t) -> Option<u64> {
         let _ = (dev, dip);
         None
     }
@@ -745,12 +753,15 @@ mod chario {
         /// At its first use on a node that has no dynamic property list,
         /// `ddi_prop_op_size` installs one: `Size` for character minors,
         /// `Nblocks` for block minors (`ddi_prop_op_size_blksize` in
-        /// `os/sunddi.c`). A device tree snapshot with dynamic properties
-        /// enabled then asks `prop_op(9E)` for `Size` of the node's
-        /// character minors and `Nblocks` of its block minors (`devinfo.c`,
-        /// `di_getprop`). Those reach the glue like any request: `Nblocks`
-        /// and every `Size` that [`CharTable::prop_size`] does not answer
-        /// are passed on to `ddi_prop_op(9F)`.
+        /// `os/sunddi.c`). A device tree snapshot that captures properties,
+        /// with dynamic property support on and a non-empty driver property
+        /// list on the node, then asks `prop_op(9E)` for `Size` of the
+        /// node's character minors and `Nblocks` of its block minors
+        /// (`di_copynode` and `di_getprop` in `io/devinfo.c`). Those reach
+        /// the glue like any request: `Nblocks` and every `Size` that
+        /// [`CharTable::prop_size`] does not answer are passed on to
+        /// `ddi_prop_op(9F)`, so an ordinary property of the node can still
+        /// answer them.
         fn answer_size(self, size: u64) -> sys::c_int {
             // SAFETY: the arguments of the prop_op(9E) call, unchanged, and
             // the helper's rules are the kernel's for every driver that
@@ -801,6 +812,13 @@ mod chario {
         }
     }
 
+    /// The glue of `prop_op(9E)`.
+    ///
+    /// # Safety
+    ///
+    /// The arguments are those of a `prop_op(9E)` call: `dip` an attached
+    /// node that the caller holds for the call, `name` NULL or a
+    /// NUL-terminated string, the other pointers as `K` uses them.
     #[allow(clippy::too_many_arguments, reason = "the shape of prop_op(9E)")]
     pub(super) unsafe fn prop_op_in<T: CharTable, K: PropKernel>(
         dev: sys::dev_t,
@@ -824,7 +842,12 @@ mod chario {
         if !asks_size(dev, op, n) {
             return K::pass(req);
         }
-        match T::prop_size(dev, dip) {
+        // SAFETY: dip is attached and held for the call, as this function
+        // requires; table_glue::prop_op has that from the kernel's callers
+        // of prop_op(9E) (specfs through the snode's s_dip, devinfo with
+        // ndi_hold_devi, e_ddi_getprop and layered handles with their own
+        // holds).
+        match unsafe { T::prop_size(dev, dip) } {
             Some(size) => K::answer_size(req, size),
             None => K::pass(req),
         }
@@ -946,9 +969,12 @@ pub mod table_glue {
     /// a device tree snapshot calls a driver's `prop_op(9E)` for every
     /// entry of the driver property list once it is not `ddi_prop_op`,
     /// where it copied the entries before (`di_getprop_prop_op` in
-    /// `io/devinfo.c`); those requests are passed on. And the first answer
-    /// may install the helper's dynamic `Size` and `Nblocks` list on the
-    /// node (see the helper's call below).
+    /// `io/devinfo.c`). Those requests follow the same rules as any other:
+    /// one named `Size` for a device number the table answers gets that
+    /// size, the rest are passed on, so an ordinary `Size` property of the
+    /// node can still be returned. And the first answer may install the
+    /// helper's dynamic `Size` and `Nblocks` list on the node (see the
+    /// helper's call below).
     #[allow(clippy::too_many_arguments, reason = "the shape of prop_op(9E)")]
     pub unsafe extern "C" fn prop_op<T: CharTable>(
         dev: sys::dev_t,
@@ -1669,7 +1695,7 @@ mod tests {
         fn same_device(_a: Minor, _b: Minor) -> bool {
             false
         }
-        fn prop_size(dev: sys::dev_t, dip: sys::dev_info_t) -> Option<u64> {
+        unsafe fn prop_size(dev: sys::dev_t, dip: sys::dev_info_t) -> Option<u64> {
             ASKED.fetch_add(1, SeqCst);
             // Only node A's own sized device has a size on node A.
             (dev == SIZED && dip == NODE_A).then_some(4096)
@@ -1691,7 +1717,8 @@ mod tests {
     fn call(dev: sys::dev_t, dip: sys::dev_info_t, op: Op, name: *const sys::c_char) -> sys::c_int {
         let mut buf = 0u64;
         let mut len: sys::c_int = 8;
-        // SAFETY: the stand-in kernel touches none of the pointers.
+        // SAFETY: the stand-in kernel and table touch none of the pointers;
+        // the stand-in nodes are never dereferenced, so no hold is needed.
         unsafe {
             chario::prop_op_in::<Table, Kernel>(dev, dip, op, 0, name.cast_mut(), (&raw mut buf).cast(), &raw mut len)
         }

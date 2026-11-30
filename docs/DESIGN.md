@@ -552,34 +552,40 @@ and the DDI does not detach during `open(9E)`.
 which specfs reports as `st_size` and as the end of the file for
 `lseek(2)` with `SEEK_END` (illumos-drm's dma-buf descriptors, whose size
 libdrm and Mesa read that way). specfs asks `prop_op(9E)` for the `Size`
-property with the common snode's mutex held (`spec_size`), and devinfo
-snapshots, `e_ddi_getprop` and layered handles call `prop_op(9E)` without
-an open file, holding the node they pass, which need not own the device
-number they pass. So the answer is `CharTable::prop_size(dev, dip)`, part
-of the trait's `unsafe` contract rather than a safe method: it must answer
-only for a device of the held node, decided before it forms a reference
-to any device, and must not sleep or wait except for a mutex that is
-never held across a call into specfs, nor drop a reference whose release
-may block. A
-missing `Sleepable` token would not enforce that (a safe method can still
-take a lock or drop a value whose destructor waits), so the obligation is
-written where the implementer asserts it. The glue answers a NULL name
-with `DDI_PROP_INVAL_ARG` and passes every request but `Size` of a real
-device number to `ddi_prop_op(9F)` without asking the table, and a `Size`
-the table does not answer as well, so a `Size` or `size` property on the
-node can still answer. It answers through the kernel's `ddi_prop_op_size`,
-with the helper's own buffer rules: for `PROP_LEN_AND_VAL_BUF` exactly 8
-bytes, else `DDI_PROP_INVAL_ARG`, stored as a `uint64_t`, which specfs's
-aligned 8-byte buffer meets. At its first use on a node without a dynamic
-property list, the helper installs `Size` (character minors) and `Nblocks`
-(block minors); a snapshot with dynamic properties then asks those of the
-node's minors, and the glue passes on whatever the table does not answer.
-A snapshot also calls a `prop_op(9E)` that is not `ddi_prop_op` for every
-entry of the driver property list, which it copied directly before; those
-are passed on. specfs caches the answer on the common snode; each close
+property with the common snode's mutex held (`spec_size`). An open file
+of the number is not guaranteed for every property caller (a device tree
+snapshot or `e_ddi_getprop` may have none), but each holds the node it
+passes, and that node need not own the device number it passes. So the
+answer is `CharTable::prop_size(dev, dip)`, an `unsafe fn` of the
+trait's `unsafe` contract. The caller promises an attached node held
+for the call, which the glue has from the kernel's callers. The
+implementation promises to answer only for a device of that node,
+decided before it forms a reference to any device, and to keep the
+locking, release and stable-answer rules of the trait's documentation,
+which also excludes a mutex held while waiting for something that
+waits for specfs. A missing `Sleepable` token would not enforce those
+(a safe method can still take a lock or drop a value whose destructor
+waits), so they are written where the implementer asserts them. The glue
+answers a NULL name with `DDI_PROP_INVAL_ARG` and passes every request
+but `Size` of a real device number to `ddi_prop_op(9F)` without asking
+the table, and a `Size` the table does not answer as well, so a `Size`
+or `size` property on the node can still answer. It answers through the
+kernel's `ddi_prop_op_size`, with the helper's own buffer rules: for
+`PROP_LEN_AND_VAL_BUF` exactly 8 bytes, else `DDI_PROP_INVAL_ARG`, stored
+as a `uint64_t`, which specfs's aligned 8-byte buffer meets. At its
+first use on a node without a dynamic property list, the helper installs
+`Size` (character minors) and `Nblocks` (block minors). A snapshot that
+captures properties, with dynamic property support on and a non-empty
+driver property list on the node (`di_copynode` in `io/devinfo.c`),
+then asks those of the node's minors. It also calls a `prop_op(9E)`
+that is not `ddi_prop_op` for every entry of the driver property list,
+which it copied directly before. All of these follow the glue's rules:
+`Size` of a device number the table answers gets that size, everything
+else is passed on and may still be answered by an ordinary property of
+the node. specfs caches the answer on the common snode; each close
 clears it, as do the first successful open when the cached size is zero
-and `spec_size_invalidate`. `module!` keeps `ddi_prop_op` for drivers with
-their own soft state.
+and `spec_size_invalidate`. `module!` keeps `ddi_prop_op` for drivers
+with their own soft state.
 
 ### 5.3 Allocation context is a type, not a flag
 
