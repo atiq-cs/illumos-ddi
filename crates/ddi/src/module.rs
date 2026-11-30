@@ -258,26 +258,6 @@ pub trait CharDevice: Sized + Send + Sync + 'static {
     fn segmap_check(&self, _minor: Minor, _req: &MapRequest, _ctx: &Sleepable) -> Result<(), Errno> {
         Ok(())
     }
-    /// Reports the size in bytes of the minor device, which specfs gives
-    /// as `st_size` of `stat(2)` and as the end of the file for
-    /// `lseek(2)` with `SEEK_END`. `None`, the default, reports no size;
-    /// specfs then gives 0 for a character device.
-    ///
-    /// Only the `prop_op(9E)` entry point of [`table_glue`] calls this, for
-    /// the `Size` property of a device number. specfs asks for it
-    /// (`spec_size` in `fs/specfs/specvnops.c`) with the mutex of the
-    /// device number's common snode held and caches the answer there until
-    /// the next close of a file of that number. The method therefore gets
-    /// no [`Sleepable`] token: it must not block except on a mutex that is
-    /// never held across a call into specfs, and must not drop a reference
-    /// whose release may block. The size must not change while a file of
-    /// the minor is open, since nothing but a close clears the cache. The
-    /// method may also run for a minor without an open file, from a
-    /// property lookup of a caller that holds the device node (see
-    /// [`CharTable`]).
-    fn size(&self, _minor: Minor) -> Option<u64> {
-        None
-    }
 }
 
 /// An `mmap(2)` request as `segmap(9E)` receives it; see
@@ -442,13 +422,9 @@ pub trait ModuleDef: Driver {
 /// found again by `lookup` (with [`same_device`](CharTable::same_device)
 /// true), as for [`Driver::instance_of_minor`].
 ///
-/// [`table_glue::prop_op`] also calls `lookup`, without an open file: for
-/// a property lookup of specfs (an open of the number in progress or
-/// done), of a device tree snapshot (`devinfo`), of `e_ddi_getprop` or of
-/// a layered handle. Each of those callers holds the device node, and the
-/// DDI does not detach a held node (`detach_node` in `os/devcfg.c` refuses
-/// while `devi_ref` is set), so the same rule covers it: a device leaves
-/// the table only in its driver's `detach(9E)`.
+/// [`prop_size`](CharTable::prop_size) carries obligations of its own,
+/// documented there: it runs without an open file and under a specfs
+/// mutex, so the rule above does not cover it.
 ///
 /// A driver module that hands the framework's table to the kernel asserts
 /// the rest with `unsafe`: the `cb_ops: unsafe <expr>` form of
@@ -466,6 +442,46 @@ pub unsafe trait CharTable: 'static {
     /// Reports whether two minor numbers of one major number belong to the
     /// same device; the minor a clone open returns must.
     fn same_device(a: Minor, b: Minor) -> bool;
+    /// The size in bytes of device number `dev` as node `dip` reports it,
+    /// for [`table_glue::prop_op`]; specfs gives it as `st_size` of
+    /// `stat(2)` and as the end of the file for `lseek(2)` with
+    /// `SEEK_END`. `None`, the default, passes the request on to
+    /// `ddi_prop_op(9F)`, so a `Size` or legacy `size` property on the
+    /// node can still answer it.
+    ///
+    /// The glue calls this only for the `Size` property of a device number
+    /// other than `DDI_DEV_T_ANY` and `DDI_DEV_T_NONE`; it forms no
+    /// reference to a device itself. The implementation, as part of this
+    /// trait's `unsafe` contract, must keep these rules (and `lookup`,
+    /// if it uses it, runs under the same ones):
+    ///
+    /// - **The held node only.** `dip` is the node the caller passed to
+    ///   `prop_op(9E)` and holds: specfs (`spec_size`, an open of the
+    ///   number in progress or done), a device tree snapshot (`devinfo`),
+    ///   `e_ddi_getprop` and layered handles each hold it, and the DDI does
+    ///   not detach a node while `devi_ref` is set (`detach_node` in
+    ///   `os/devcfg.c`). That hold covers the device of `dip` and nothing
+    ///   else, and `dev` need not belong to `dip`: a snapshot of one
+    ///   instance passes the device numbers of its node's property records,
+    ///   which a driver may key by any minor, another instance's included.
+    ///   Return a size only for a device that `dip` owns, and establish
+    ///   that from `dev` and `dip` before forming a reference to any
+    ///   device's state.
+    /// - **No blocking.** specfs calls `prop_op(9E)` with the mutex of the
+    ///   device number's common snode held (`spec_size` in
+    ///   `fs/specfs/specvnops.c`). Do not block, do not drop a reference
+    ///   whose release may block, and take no lock that is ever held across
+    ///   a call into specfs or while waiting for one.
+    /// - **A stable answer.** specfs caches the answer on the common snode.
+    ///   Every close of a file of the number clears it, as do the first
+    ///   successful open when the cached size is zero and
+    ///   `spec_size_invalidate`; nothing clears it when the size changes.
+    ///   Report a size that stays the same while a file of the number is
+    ///   open.
+    fn prop_size(dev: sys::dev_t, dip: sys::dev_info_t) -> Option<u64> {
+        let _ = (dev, dip);
+        None
+    }
 }
 
 /// The character-device entry points, generic over the way a device number
@@ -718,23 +734,36 @@ mod chario {
     impl PropRequest {
         /// Passes the request on unchanged.
         fn pass(self) -> sys::c_int {
-            // SAFETY: the arguments of the prop_op(9E) call, unchanged.
+            // SAFETY: the arguments of the prop_op(9E) call, unchanged; the
+            // name is not NULL (prop_op_in answers that itself).
             unsafe { sys::ddi_prop_op(self.dev, self.dip, self.op, self.flags, self.name, self.valuep, self.lengthp) }
         }
 
         /// Answers a `Size` request ([`asks_size`]) with `size` bytes.
         ///
-        /// At its first use on a node, `ddi_prop_op_size` registers the
-        /// dynamic properties `Size` (character minors) and `Nblocks`
-        /// (block minors) on it (`ddi_prop_op_size_blksize` in
-        /// `os/sunddi.c`). A device tree snapshot then asks `prop_op(9E)`
-        /// for `Size` of every character minor node of the driver; a minor
-        /// whose [`CharDevice::size`] is `None` passes that on to
-        /// `ddi_prop_op(9F)`, finds nothing, and the snapshot shows no
-        /// property for it, as before.
+        /// At its first use on a node that has no dynamic property list,
+        /// `ddi_prop_op_size` installs one: `Size` for character minors,
+        /// `Nblocks` for block minors (`ddi_prop_op_size_blksize` in
+        /// `os/sunddi.c`). A device tree snapshot with dynamic properties
+        /// enabled then asks `prop_op(9E)` for `Size` of the node's
+        /// character minors and `Nblocks` of its block minors (`devinfo.c`,
+        /// `di_getprop`). Those reach the glue like any request: `Nblocks`
+        /// and every `Size` that [`CharTable::prop_size`] does not answer
+        /// are passed on to `ddi_prop_op(9F)`.
         fn answer_size(self, size: u64) -> sys::c_int {
-            // SAFETY: the arguments of the prop_op(9E) call, unchanged; the
-            // helper interprets valuep and lengthp as ddi_prop_op does.
+            // SAFETY: the arguments of the prop_op(9E) call, unchanged, and
+            // the helper's rules are the kernel's for every driver that
+            // calls it, not ours to change (`ddi_prop_op_size_blksize` in
+            // `os/sunddi.c`). It reads *lengthp first, as the caller's
+            // length, then sets it to 8 for Size. For PROP_LEN_AND_VAL_BUF
+            // it requires that length to be exactly 8 and returns
+            // DDI_PROP_INVAL_ARG otherwise, also for a shorter buffer, where
+            // ddi_prop_op(9F) documents DDI_PROP_BUF_TOO_SMALL; it then
+            // stores the size through a uint64_t pointer to valuep. For
+            // PROP_LEN_AND_VAL_ALLOC it allocates the 8 bytes (KM_SLEEP only
+            // with DDI_PROP_CANSLEEP) and stores the pointer through valuep.
+            // specfs, the caller this serves, passes an aligned 8-byte
+            // buffer and length 8 (spec_size).
             unsafe {
                 sys::ddi_prop_op_size(
                     self.dev,
@@ -751,7 +780,7 @@ mod chario {
     }
 
     #[allow(clippy::too_many_arguments, reason = "the shape of prop_op(9E)")]
-    pub(super) unsafe fn prop_op_in<L: Lookup>(
+    pub(super) unsafe fn prop_op_in<T: CharTable>(
         dev: sys::dev_t,
         dip: sys::dev_info_t,
         op: sys::ddi_prop_op_t,
@@ -760,18 +789,20 @@ mod chario {
         valuep: sys::caddr_t,
         lengthp: *mut sys::c_int,
     ) -> sys::c_int {
+        // ddi_prop_op compares the names of the node's properties with
+        // this one (DDI_STRSAME), so a NULL name is not passed on.
+        if name.is_null() {
+            return sys::DDI_PROP_INVAL_ARG;
+        }
         let req = PropRequest { dev, dip, op, flags, name, valuep, lengthp };
         // SAFETY: a property name is a NUL-terminated string that the
         // caller keeps for the call.
-        let n = if name.is_null() { None } else { Some(unsafe { CStr::from_ptr(name) }) };
-        // Everything but a Size request goes on before any device lookup.
+        let n = unsafe { CStr::from_ptr(name) };
+        // Everything but a Size request goes on without asking the table.
         if !asks_size(dev, op, n) {
             return req.pass();
         }
-        // SAFETY: called from prop_op(9E) for dev; CharTable covers a
-        // lookup without an open file.
-        let Some((minor, inst)) = (unsafe { L::find(dev) }) else { return req.pass() };
-        match inst.size(minor) {
+        match T::prop_size(dev, dip) {
             Some(size) => req.answer_size(size),
             None => req.pass(),
         }
@@ -784,12 +815,12 @@ mod chario {
 /// (`PROP_LEN`, `PROP_LEN_AND_VAL_BUF`, `PROP_LEN_AND_VAL_ALLOC`; it fails
 /// `PROP_EXISTS`). The glue passes every other request to
 /// `ddi_prop_op(9F)` unchanged.
-fn asks_size(dev: sys::dev_t, op: sys::ddi_prop_op_t, name: Option<&CStr>) -> bool {
+fn asks_size(dev: sys::dev_t, op: sys::ddi_prop_op_t, name: &CStr) -> bool {
     use sys::ddi_prop_op_t as Op;
     dev != sys::DDI_DEV_T_ANY
         && dev != sys::DDI_DEV_T_NONE
         && (op == Op::PROP_LEN || op == Op::PROP_LEN_AND_VAL_BUF || op == Op::PROP_LEN_AND_VAL_ALLOC)
-        && name == Some(c"Size")
+        && name == c"Size"
 }
 
 /// The character-device entry points of a module that serves devices other
@@ -880,14 +911,22 @@ pub mod table_glue {
     /// The `prop_op(9E)` entry point for the devices of a [`CharTable`].
     ///
     /// It answers the `Size` property of a device number with the size
-    /// [`CharDevice::size`] reports for the minor, through the kernel's
-    /// `ddi_prop_op_size`, which is what specfs gives as the size of the
-    /// device (`stat(2)`, `lseek(2)` with `SEEK_END`). Every other request
-    /// (another property, `DDI_DEV_T_ANY` or `DDI_DEV_T_NONE`, an operation
-    /// the helper does not serve, a minor without a size) goes to
-    /// `ddi_prop_op(9F)` unchanged, the first ones before any device
-    /// lookup, so a driver that puts this in place of `ddi_prop_op` changes
-    /// nothing else.
+    /// [`CharTable::prop_size`] reports for it on the node passed in,
+    /// through the kernel's `ddi_prop_op_size`; specfs gives that as the
+    /// size of the device (`stat(2)`, `lseek(2)` with `SEEK_END`). A NULL
+    /// property name is answered with `DDI_PROP_INVAL_ARG`. Every other
+    /// request (another property, `DDI_DEV_T_ANY` or `DDI_DEV_T_NONE`, an
+    /// operation the helper does not serve) goes to `ddi_prop_op(9F)`
+    /// unchanged without asking the table, and so does a `Size` that
+    /// `prop_size` does not answer.
+    ///
+    /// Putting this in place of `ddi_prop_op` changes more than the size:
+    /// a device tree snapshot calls a driver's `prop_op(9E)` for every
+    /// entry of the driver property list once it is not `ddi_prop_op`,
+    /// where it copied the entries before (`di_getprop_prop_op` in
+    /// `io/devinfo.c`); those requests are passed on. And the first answer
+    /// may install the helper's dynamic `Size` and `Nblocks` list on the
+    /// node (see the helper's call below).
     #[allow(clippy::too_many_arguments, reason = "the shape of prop_op(9E)")]
     pub unsafe extern "C" fn prop_op<T: CharTable>(
         dev: sys::dev_t,
@@ -899,9 +938,7 @@ pub mod table_glue {
         lengthp: *mut sys::c_int,
     ) -> sys::c_int {
         // SAFETY: the caller is the kernel, calling the entry point.
-        unsafe {
-            super::chario::prop_op_in::<super::chario::TableLookup<T>>(dev, dip, op, flags, name, valuep, lengthp)
-        }
+        unsafe { super::chario::prop_op_in::<T>(dev, dip, op, flags, name, valuep, lengthp) }
     }
 
     /// The `devmap(9E)` entry point for the devices of a [`CharTable`], installed by the
@@ -1564,23 +1601,22 @@ mod tests {
     fn size_requests() {
         let dev: sys::dev_t = (5 << 32) | 0x4000_0001;
         for op in [Op::PROP_LEN, Op::PROP_LEN_AND_VAL_BUF, Op::PROP_LEN_AND_VAL_ALLOC] {
-            assert!(asks_size(dev, op, Some(c"Size")));
+            assert!(asks_size(dev, op, c"Size"));
         }
         // The helper fails PROP_EXISTS: ddi_prop_op answers it.
-        assert!(!asks_size(dev, Op::PROP_EXISTS, Some(c"Size")));
-        assert!(!asks_size(dev, Op(7), Some(c"Size")));
+        assert!(!asks_size(dev, Op::PROP_EXISTS, c"Size"));
+        assert!(!asks_size(dev, Op(7), c"Size"));
     }
 
     #[test]
     fn everything_else_passes_before_any_lookup() {
         let dev: sys::dev_t = (5 << 32) | 0x4000_0001;
         let op = Op::PROP_LEN_AND_VAL_BUF;
-        assert!(!asks_size(sys::DDI_DEV_T_ANY, op, Some(c"Size")));
-        assert!(!asks_size(sys::DDI_DEV_T_NONE, op, Some(c"Size")));
+        assert!(!asks_size(sys::DDI_DEV_T_ANY, op, c"Size"));
+        assert!(!asks_size(sys::DDI_DEV_T_NONE, op, c"Size"));
         // Only Size: the legacy names and others are not the device's.
         for name in [c"size", c"Nblocks", c"nblocks", c"blksize", c"Sizes", c"Siz", c""] {
-            assert!(!asks_size(dev, op, Some(name)));
+            assert!(!asks_size(dev, op, name));
         }
-        assert!(!asks_size(dev, op, None));
     }
 }
